@@ -430,18 +430,32 @@ async def reset_no(call: CallbackQuery):
     await call.answer()
 
 
+def link_kind(link: str) -> str:
+    """Карты — ссылки с /maps, всё остальное (отзывы о сайтах) — Браузер."""
+    return "Карты" if re.search(r"yandex\.[a-z.]+/maps", link.lower()) else "Браузер"
+
+
 @router.message(F.text == BTN_REPORT)
 async def report(message: Message):
     groups = await passed_groups()
     if not groups:
         await message.answer("Пройденных пока нет, отчёт пустой.")
         return
-    lines = [f"{i}) {link} - {n}" for i, (link, n) in enumerate(groups, 1)]
+
+    sections = [("Яндекс Карты", "Карты"), ("Яндекс Браузер", "Браузер")]
+    lines = ["📊 Отчёт по пройденным (ссылка - сколько пришло):"]
+    for title, kind in sections:
+        items = [(link, n) for link, n in groups if link_kind(link) == kind]
+        if not items:
+            continue
+        lines += ["", f"▫️ {title}"]
+        lines += [f"{i}) {link} - {n}" for i, (link, n) in enumerate(items, 1)]
+        lines.append(f"Итого {title}: ссылок {len(items)}, отзывов {sum(n for _, n in items)}")
     total = sum(n for _, n in groups)
-    lines += ["", f"Итого: ссылок {len(groups)}, отзывов {total}"]
+    lines += ["", f"ВСЕГО: ссылок {len(groups)}, отзывов {total}"]
 
     no_preview = LinkPreviewOptions(is_disabled=True)
-    chunk = "📊 Отчёт по пройденным (ссылка - сколько пришло):\n"
+    chunk = ""
     for line in lines:
         if len(chunk) + len(line) + 1 > 3800:
             await message.answer(chunk, link_preview_options=no_preview)
