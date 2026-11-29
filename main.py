@@ -51,19 +51,24 @@ ADD_TTL = 900            # режим добавления сам выключа
 BTN_PASSED = "✅ Пройденные"
 BTN_RESET = "🔄 Сбросить пройденные"
 BTN_UNPASS = "↩️ Убрать из пройденных"
+BTN_REPORT = "📊 Отчёт"
+BTN_LINK = "🔗 Заменить ссылку"
 BTN_ADD = "➕ Добавить"
 BTN_CANCEL = "❌ Отмена"
 
 router = Router()
 ADD: dict[int, dict] = {}              # user_id -> то, что уже прислали для нового отзыва
 PENDING_TEXT: dict[tuple, str] = {}    # (chat_id, message_id) -> ненайденный текст
+REPL: dict[int, dict] = {}             # user_id -> какую ссылку меняем
+REPL_LISTS: dict[int, list] = {}       # user_id -> список ссылок, показанный кнопками
 
 
 def kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=BTN_PASSED), KeyboardButton(text=BTN_RESET)],
-            [KeyboardButton(text=BTN_UNPASS)],
+            [KeyboardButton(text=BTN_PASSED), KeyboardButton(text=BTN_REPORT)],
+            [KeyboardButton(text=BTN_UNPASS), KeyboardButton(text=BTN_LINK)],
+            [KeyboardButton(text=BTN_RESET)],
             [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_CANCEL)],
         ],
         resize_keyboard=True,
@@ -135,6 +140,25 @@ async def init_db():
             await db.execute("ALTER TABLE reviews ADD COLUMN was_passed INTEGER NOT NULL DEFAULT 0")
             await db.execute("UPDATE reviews SET was_passed = 1 WHERE passed = 1")
         await db.commit()
+
+
+async def passed_groups() -> list:
+    """[(ссылка, сколько пройденных отзывов)] в порядке прохождения."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT link FROM reviews WHERE passed = 1 ORDER BY passed_at, id")
+        rows = await cur.fetchall()
+    groups: dict[str, int] = {}
+    for (link,) in rows:
+        groups[link] = groups.get(link, 0) + 1
+    return list(groups.items())
+
+
+def get_repl(uid: int):
+    d = REPL.get(uid)
+    if d and time.time() - d["_t"] > ADD_TTL:
+        REPL.pop(uid, None)
+        return None
+    return d
 
 
 async def count_reviews() -> int:
@@ -283,6 +307,8 @@ async def start(message: Message):
         "• Добавить: пришли скрин и ссылку (каждое отдельным сообщением), потом текст. "
         "Или начни с текста: если его нет в базе, нажми «➕ Добавить этот текст».\n"
         "• «✅ Пройденные» — список по ссылкам.\n"
+        "• «📊 Отчёт» — ссылка и сколько отзывов пришло.\n"
+        "• «🔗 Заменить ссылку» — поменять ссылку у отзывов.\n"
         "• «↩️ Убрать из пройденных» — убрать отдельные.\n"
         "• «🔄 Сбросить пройденные» — начать новый отчёт.",
         reply_markup=kb(),
@@ -300,6 +326,7 @@ async def add_mode(message: Message):
 @router.message(F.text == BTN_CANCEL)
 async def cancel(message: Message):
     ADD.pop(message.from_user.id, None)
+    REPL.pop(message.from_user.id, None)
     await message.answer("Отменено. Снова в режиме поиска.", reply_markup=kb())
 
 
@@ -403,6 +430,68 @@ async def reset_no(call: CallbackQuery):
     await call.answer()
 
 
+@router.message(F.text == BTN_REPORT)
+async def report(message: Message):
+    groups = await passed_groups()
+    if not groups:
+        await message.answer("Пройденных пока нет, отчёт пустой.")
+        return
+    lines = [f"{i}) {link} - {n}" for i, (link, n) in enumerate(groups, 1)]
+    total = sum(n for _, n in groups)
+    lines += ["", f"Итого: ссылок {len(groups)}, отзывов {total}"]
+
+    no_preview = LinkPreviewOptions(is_disabled=True)
+    chunk = "📊 Отчёт по пройденным (ссылка - сколько пришло):\n"
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 3800:
+            await message.answer(chunk, link_preview_options=no_preview)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await message.answer(chunk, link_preview_options=no_preview)
+
+
+@router.message(F.text == BTN_LINK)
+async def replace_start(message: Message):
+    uid = message.from_user.id
+    ADD.pop(uid, None)
+    REPL.pop(uid, None)
+    groups = await passed_groups()
+    if not groups:
+        await message.answer("Пройденных пока нет. Ссылку можно менять у пройденных отзывов.")
+        return
+    groups = groups[:90]
+    REPL_LISTS[uid] = [link for link, _ in groups]
+    lines = [f"{i}) {link} - {n} шт." for i, (link, n) in enumerate(groups, 1)]
+    buttons = [
+        InlineKeyboardButton(text=str(i), callback_data=f"rl:{i - 1}")
+        for i in range(1, len(groups) + 1)
+    ]
+    rows = [buttons[i:i + 5] for i in range(0, len(buttons), 5)]
+    await message.answer(
+        "Какую ссылку заменить? Нажми её номер:\n\n" + "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+@router.callback_query(F.data.startswith("rl:"))
+async def replace_pick(call: CallbackQuery):
+    uid = call.from_user.id
+    idx = int(call.data.split(":")[1])
+    links = REPL_LISTS.get(uid) or []
+    if idx >= len(links):
+        await call.answer("Список устарел, нажми «🔗 Заменить ссылку» заново", show_alert=True)
+        return
+    old = links[idx]
+    REPL[uid] = {"old": old, "_t": time.time()}
+    await call.message.answer(
+        f"Пришли новую ссылку взамен:\n{old}",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+    await call.answer()
+
+
 @router.message(Command("count"))
 async def count(message: Message):
     await message.answer(f"В базе записей: {await count_reviews()}")
@@ -439,6 +528,25 @@ async def on_message(message: Message):
     if raw.startswith("/") and not message.photo:
         return
     link = extract_link(message)
+
+    rp = get_repl(uid)
+    if rp:
+        if not link:
+            await message.answer("Жду новую ссылку. Или нажми «❌ Отмена».")
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "UPDATE reviews SET link = ? WHERE link = ?", (link, rp["old"])
+            )
+            n = cur.rowcount
+            await db.commit()
+        REPL.pop(uid, None)
+        await message.answer(
+            f"🔗 Ссылка заменена в отзывах: {n}\nБыло: {rp['old']}\nСтало: {link}",
+            reply_markup=kb(),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return
 
     data = get_add(uid)
     if data is None and (message.photo or link):
