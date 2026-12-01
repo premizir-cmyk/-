@@ -5,6 +5,7 @@
 Запуск: python main.py
 """
 import asyncio
+import io
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ import sqlite3
 import time
 from difflib import SequenceMatcher
 
+import aiohttp
 import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
@@ -29,6 +31,7 @@ from aiogram.types import (
 )
 
 TOKEN = os.getenv("BOT_TOKEN", "")
+OCR_API_KEY = os.getenv("OCR_API_KEY", "")  # бесплатный ключ ocr.space (для «🔍 Проверить скрин»)
 
 # ---------- где лежит база ----------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +56,8 @@ BTN_RESET = "🔄 Сбросить пройденные"
 BTN_UNPASS = "↩️ Убрать из пройденных"
 BTN_REPORT = "📊 Отчёт"
 BTN_LINK = "🔗 Заменить ссылку"
+BTN_SCAN = "🔍 Проверить скрин"
+OCR_MAX_BYTES = 1_000_000  # лимит бесплатного OCR.space
 BTN_ADD = "➕ Добавить"
 BTN_CANCEL = "❌ Отмена"
 
@@ -61,6 +66,7 @@ ADD: dict[int, dict] = {}              # user_id -> то, что уже прис
 PENDING_TEXT: dict[tuple, str] = {}    # (chat_id, message_id) -> ненайденный текст
 REPL: dict[int, dict] = {}             # user_id -> какую ссылку меняем
 REPL_LISTS: dict[int, list] = {}       # user_id -> список ссылок, показанный кнопками
+CHECK: dict[int, dict] = {}            # user_id -> режим «проверить скрин»
 
 
 def kb() -> ReplyKeyboardMarkup:
@@ -68,7 +74,7 @@ def kb() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=BTN_PASSED), KeyboardButton(text=BTN_REPORT)],
             [KeyboardButton(text=BTN_UNPASS), KeyboardButton(text=BTN_LINK)],
-            [KeyboardButton(text=BTN_RESET)],
+            [KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_RESET)],
             [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_CANCEL)],
         ],
         resize_keyboard=True,
@@ -157,6 +163,14 @@ def get_repl(uid: int):
     d = REPL.get(uid)
     if d and time.time() - d["_t"] > ADD_TTL:
         REPL.pop(uid, None)
+        return None
+    return d
+
+
+def get_check(uid: int):
+    d = CHECK.get(uid)
+    if d and time.time() - d["_t"] > ADD_TTL:
+        CHECK.pop(uid, None)
         return None
     return d
 
@@ -309,6 +323,7 @@ async def start(message: Message):
         "• «✅ Пройденные» — список по ссылкам.\n"
         "• «📊 Отчёт» — ссылка и сколько отзывов пришло.\n"
         "• «🔗 Заменить ссылку» — поменять ссылку у отзывов.\n"
+        "• «🔍 Проверить скрин» — пришли скрин страницы отзывов, найду твои и отмечу пройденными.\n"
         "• «↩️ Убрать из пройденных» — убрать отдельные.\n"
         "• «🔄 Сбросить пройденные» — начать новый отчёт.",
         reply_markup=kb(),
@@ -327,6 +342,7 @@ async def add_mode(message: Message):
 async def cancel(message: Message):
     ADD.pop(message.from_user.id, None)
     REPL.pop(message.from_user.id, None)
+    CHECK.pop(message.from_user.id, None)
     await message.answer("Отменено. Снова в режиме поиска.", reply_markup=kb())
 
 
@@ -506,6 +522,161 @@ async def replace_pick(call: CallbackQuery):
     await call.answer()
 
 
+# ---------- проверка скрина (бесплатный OCR.space) ----------
+
+def pick_image(message: Message):
+    """(file_id, размер) картинки из фото или файла-картинки."""
+    if message.photo:
+        ok = [p for p in message.photo if (p.file_size or 0) <= OCR_MAX_BYTES]
+        p = ok[-1] if ok else message.photo[0]
+        return p.file_id, (p.file_size or 0)
+    d = message.document
+    if d and (d.mime_type or "").startswith("image/"):
+        return d.file_id, (d.file_size or 0)
+    return None, 0
+
+
+async def ocr_space(image: bytes) -> str:
+    form = aiohttp.FormData()
+    form.add_field("file", image, filename="screen.jpg", content_type="image/jpeg")
+    form.add_field("OCREngine", "2")
+    form.add_field("scale", "true")
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            "https://api.ocr.space/parse/image", data=form, headers={"apikey": OCR_API_KEY}
+        ) as resp:
+            data = await resp.json(content_type=None)
+    if data.get("IsErroredOnProcessing"):
+        err = data.get("ErrorMessage")
+        raise RuntimeError(", ".join(err) if isinstance(err, list) else str(err))
+    results = data.get("ParsedResults") or []
+    return " ".join(r.get("ParsedText", "") for r in results)
+
+
+def find_in_text(blob: str, rows: list) -> list:
+    """Какие отзывы из базы встречаются в распознанном тексте скрина."""
+    words = set(blob.split())
+    sm = SequenceMatcher(None, autojunk=False)
+    sm.set_seq2(blob)
+    found = []
+    for rid, text, tn, passed, was_passed in rows:
+        tw = tn.split()
+        if len(tw) < 5:
+            continue  # слишком короткие отзывы легко спутать
+        if sum(1 for w in tw if w in words) / len(tw) < 0.6:
+            continue
+        sm.set_seq1(tn)
+        cover = sum(b.size for b in sm.get_matching_blocks() if b.size >= 4) / len(tn)
+        if cover >= 0.7:
+            found.append((rid, text, passed, was_passed))
+    return found
+
+
+async def send_chunks(message: Message, lines: list):
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 3800:
+            await message.answer(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await message.answer(chunk)
+
+
+def snip(text: str, n: int = 70) -> str:
+    return text if len(text) <= n else text[:n] + "…"
+
+
+async def scan_screen(message: Message):
+    file_id, size = pick_image(message)
+    if not file_id:
+        return
+    if size > OCR_MAX_BYTES:
+        await message.answer(
+            "Скрин больше 1 МБ, бесплатный OCR его не примет. "
+            "Пришли обычным фото (не файлом) или обрежь скрин."
+        )
+        return
+    await message.answer("🔍 Читаю скрин…")
+    try:
+        buf = io.BytesIO()
+        await message.bot.download(file_id, destination=buf)
+        text = await ocr_space(buf.getvalue())
+    except Exception as e:
+        logging.exception("ocr")
+        await message.answer(f"Не удалось распознать скрин: {e}")
+        return
+
+    blob = norm(text)
+    if len(blob) < 30:
+        await message.answer("Текст на скрине не прочитался. Пришли скрин покрупнее и чётче.")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id, text, text_norm, passed, was_passed FROM reviews")
+        rows = await cur.fetchall()
+        found = find_in_text(blob, rows)
+        new = [f for f in found if not f[2] and not f[3]]
+        for rid, *_ in new:
+            await db.execute(
+                "UPDATE reviews SET passed = 1, was_passed = 1, passed_at = CURRENT_TIMESTAMP "
+                "WHERE id = ?",
+                (rid,),
+            )
+        await db.commit()
+
+    already = [f for f in found if f[2]]
+    earlier = [f for f in found if not f[2] and f[3]]
+    if not found:
+        await message.answer(
+            "Твоих отзывов на скрине не нашёл. Если текст мелкий, пришли скрин покрупнее."
+        )
+        return
+
+    lines = ["🔍 Скрин обработан"]
+    if new:
+        lines += ["", f"✅ Отмечено пройденными: {len(new)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(new, 1)]
+    if already:
+        lines += ["", f"↩️ Уже были в пройденных: {len(already)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(already, 1)]
+    if earlier:
+        lines += ["", f"⏮ Были в прошлых отчётах, не отмечал: {len(earlier)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(earlier, 1)]
+    await send_chunks(message, lines)
+
+
+@router.message(F.text == BTN_SCAN)
+async def scan_start(message: Message):
+    uid = message.from_user.id
+    if not OCR_API_KEY:
+        await message.answer(
+            "Нужен бесплатный ключ распознавания OCR.space:\n"
+            "1) открой ocr.space/ocrapi/freekey и введи почту;\n"
+            "2) подтверди письмо и скопируй ключ;\n"
+            "3) в настройках бота на хостинге добавь переменную OCR_API_KEY со значением ключа "
+            "и перезапусти бота."
+        )
+        return
+    ADD.pop(uid, None)
+    REPL.pop(uid, None)
+    CHECK[uid] = {"_t": time.time()}
+    await message.answer(
+        "Присылай скрин со страницей отзывов, по одному (можно несколько подряд). "
+        "Я найду твои отзывы и отмечу пройденными. Выйти: «❌ Отмена».",
+        reply_markup=kb(),
+    )
+
+
+@router.message(lambda m: m.document is not None and (m.document.mime_type or "").startswith("image/"))
+async def on_image_doc(message: Message):
+    ck = get_check(message.from_user.id)
+    if ck:
+        ck["_t"] = time.time()
+        await scan_screen(message)
+
+
 @router.message(Command("count"))
 async def count(message: Message):
     await message.answer(f"В базе записей: {await count_reviews()}")
@@ -560,6 +731,15 @@ async def on_message(message: Message):
             reply_markup=kb(),
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
+        return
+
+    ck = get_check(uid)
+    if ck:
+        if message.photo:
+            ck["_t"] = time.time()
+            await scan_screen(message)
+        else:
+            await message.answer("Жду скрин. Или нажми «❌ Отмена».")
         return
 
     data = get_add(uid)
