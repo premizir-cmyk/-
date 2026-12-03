@@ -63,6 +63,7 @@ BTN_CANCEL = "❌ Отмена"
 
 router = Router()
 ADD: dict[int, dict] = {}              # user_id -> то, что уже прислали для нового отзыва
+BULK_ADD: set[int] = set()             # user_id -> режим массовой заливки текстов без фото и ссылки
 PENDING_TEXT: dict[tuple, str] = {}    # (chat_id, message_id) -> ненайденный текст
 REPL: dict[int, dict] = {}             # user_id -> какую ссылку меняем
 REPL_LISTS: dict[int, list] = {}       # user_id -> список ссылок, показанный кнопками
@@ -142,7 +143,6 @@ async def init_db():
         if "passed_at" not in cols:
             await db.execute("ALTER TABLE reviews ADD COLUMN passed_at TIMESTAMP")
         if "was_passed" not in cols:
-            # «когда-либо был в пройденных» — не сбрасывается кнопкой «Сбросить пройденные»
             await db.execute("ALTER TABLE reviews ADD COLUMN was_passed INTEGER NOT NULL DEFAULT 0")
             await db.execute("UPDATE reviews SET was_passed = 1 WHERE passed = 1")
         await db.commit()
@@ -197,6 +197,40 @@ def new_add(uid: int) -> dict:
     return ADD[uid]
 
 
+async def bulk_save_texts(message: Message, raw_block: str):
+    """Заливка пачки текстов без скрина и ссылки."""
+    blocks = [b.strip() for b in raw_block.split("\n\n") if b.strip()]
+    if len(blocks) <= 1:
+        blocks = [line.strip() for line in raw_block.splitlines() if line.strip()]
+    if not blocks:
+        await message.answer("Пустой список текстов.", reply_markup=kb())
+        return
+
+    added = 0
+    skipped = 0
+    async with aiosqlite.connect(DB_PATH) as db:
+        for txt in blocks:
+            tn = norm(txt)
+            if not tn:
+                continue
+            cur = await db.execute("SELECT 1 FROM reviews WHERE text_norm = ?", (tn,))
+            if await cur.fetchone():
+                skipped += 1
+                continue
+            await db.execute(
+                "INSERT INTO reviews (text, text_norm, photo, link) VALUES (?, ?, ?, ?)",
+                (txt, tn, "no_photo", "no_link"),
+            )
+            added += 1
+        await db.commit()
+
+    await message.answer(
+        f"✅ Залито текстов: {added} (пропущено дублей/пустых: {skipped}).\n"
+        "Можешь прислать ещё или нажать «❌ Отмена».",
+        reply_markup=kb(),
+    )
+
+
 async def save_review(message: Message, data: dict):
     text, photo, link = data["text"], data["photo"], data["link"]
     tn = norm(text)
@@ -217,21 +251,23 @@ async def save_review(message: Message, data: dict):
     if row is None:
         await message.answer(f"✅ Сохранено в базу.\n«{text[:80]}»", reply_markup=kb())
         return
-    # такой отзыв уже есть — ничего не меняем, показываем старую запись
     old_photo, old_link, passed, was_passed = row
     note = (
         "⚠️ Уже был в пройденных, не сохранил."
         if passed or was_passed
         else "⚠️ Такой текст уже есть в базе, не сохранил."
     )
-    await message.answer_photo(old_photo, caption=f"{note}\n🔗 {old_link}"[:1024], reply_markup=kb())
+    if old_photo and old_photo != "no_photo":
+        await message.answer_photo(old_photo, caption=f"{note}\n🔗 {old_link}"[:1024], reply_markup=kb())
+    else:
+        await message.answer(f"{note}\n🔗 {old_link}", reply_markup=kb(), link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 async def collect(message: Message, uid: int, data: dict, raw: str, link):
     if message.photo:
         data["photo"] = message.photo[-1].file_id
     if link:
-        data["link"] = link          # текст рядом со ссылкой не берём
+        data["link"] = link
     elif raw:
         data["text"] = raw
     data["_t"] = time.time()
@@ -296,7 +332,12 @@ async def search(message: Message, raw: str):
     else:
         mark = "✅ Отмечен как пройденный"
     pct = "" if score >= 0.999 else f"\nСовпадение: {int(score * 100)}%"
-    await message.answer_photo(photo, caption=f"{mark}\n🔗 {link}{pct}"[:1024])
+    snippet = text if len(text) <= 500 else text[:500] + "…"
+    cap = f"{mark}\n🔗 {link}{pct}\n\n📝 {snippet}"[:1024]
+    if photo and photo != "no_photo":
+        await message.answer_photo(photo, caption=cap)
+    else:
+        await message.answer(cap, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 @router.callback_query(F.data == "addtext")
@@ -315,9 +356,11 @@ async def add_text(call: CallbackQuery):
 @router.message(CommandStart())
 async def start(message: Message):
     ADD.pop(message.from_user.id, None)
+    BULK_ADD.discard(message.from_user.id)
     await message.answer(
         "Привет! Как пользоваться:\n\n"
         "• Найти отзыв: отправь его текст — пришлю скрин и ссылку, отзыв попадёт в пройденные.\n"
+        "• /bulk_add — массово залить тексты без скрина и ссылки.\n"
         "• Добавить: пришли скрин и ссылку (каждое отдельным сообщением), потом текст. "
         "Или начни с текста: если его нет в базе, нажми «➕ Добавить этот текст».\n"
         "• «✅ Пройденные» — список по ссылкам.\n"
@@ -330,9 +373,25 @@ async def start(message: Message):
     )
 
 
+@router.message(Command("bulk_add"))
+async def bulk_add_start(message: Message):
+    uid = message.from_user.id
+    ADD.pop(uid, None)
+    REPL.pop(uid, None)
+    CHECK.pop(uid, None)
+    BULK_ADD.add(uid)
+    await message.answer(
+        "Режим массовой заливки текстов (без скрина и ссылки).\n"
+        "Присылай тексты (каждый с новой строки или через пустую строку).\n"
+        "Чтобы выйти — «❌ Отмена» или /cancel.",
+        reply_markup=kb(),
+    )
+
+
 @router.message(Command("add"))
 @router.message(F.text == BTN_ADD)
 async def add_mode(message: Message):
+    BULK_ADD.discard(message.from_user.id)
     new_add(message.from_user.id)
     await message.answer("Режим добавления. Присылай скрин, ссылку и текст.", reply_markup=kb())
 
@@ -343,6 +402,7 @@ async def cancel(message: Message):
     ADD.pop(message.from_user.id, None)
     REPL.pop(message.from_user.id, None)
     CHECK.pop(message.from_user.id, None)
+    BULK_ADD.discard(message.from_user.id)
     await message.answer("Отменено. Снова в режиме поиска.", reply_markup=kb())
 
 
@@ -350,21 +410,23 @@ async def cancel(message: Message):
 async def passed_list(message: Message):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT photo, link FROM reviews WHERE passed = 1 ORDER BY passed_at, id"
+            "SELECT photo, link, text FROM reviews WHERE passed = 1 ORDER BY passed_at, id"
         )
         rows = await cur.fetchall()
     if not rows:
         await message.answer("Пройденных пока нет.")
         return
 
-    groups: dict[str, list[str]] = {}
-    for photo, link in rows:
-        groups.setdefault(link, []).append(photo)
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for photo, link, text in rows:
+        groups.setdefault(link, []).append((photo, text))
 
     await message.answer(f"Пройденные: ссылок {len(groups)}, отзывов {len(rows)}")
     no_preview = LinkPreviewOptions(is_disabled=True)
-    for num, (link, photos) in enumerate(groups.items(), 1):
+    for num, (link, items) in enumerate(groups.items(), 1):
         await message.answer(f"{num}) {link}", link_preview_options=no_preview)
+        photos = [p for p, _ in items if p and p != "no_photo"]
+        texts_only = [t for p, t in items if not p or p == "no_photo"]
         for i in range(0, len(photos), 10):
             chunk = photos[i:i + 10]
             if len(chunk) == 1:
@@ -373,6 +435,8 @@ async def passed_list(message: Message):
                 await message.answer_media_group(
                     [InputMediaPhoto(media=p, caption=link[:1024]) for p in chunk]
                 )
+        for t in texts_only:
+            await message.answer(f"📝 {t[:900]}", link_preview_options=no_preview)
         await asyncio.sleep(0.5)
 
 
@@ -394,7 +458,10 @@ async def unpass_list(message: Message):
                 InlineKeyboardButton(text="❌ Убрать", callback_data=f"unpass:{rid}")
             ]]
         )
-        await message.answer_photo(photo, caption=f"🔗 {link}\n\n{snippet}"[:1024], reply_markup=markup)
+        if photo and photo != "no_photo":
+            await message.answer_photo(photo, caption=f"🔗 {link}\n\n{snippet}"[:1024], reply_markup=markup)
+        else:
+            await message.answer(f"🔗 {link}\n\n{snippet}", reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
         await asyncio.sleep(0.3)
 
 
@@ -405,7 +472,10 @@ async def unpass(call: CallbackQuery):
         await db.execute("UPDATE reviews SET passed = 0, was_passed = 0, passed_at = NULL WHERE id = ?", (rid,))
         await db.commit()
     try:
-        await call.message.edit_caption(caption="↩️ Убрано из пройденных")
+        if call.message.photo:
+            await call.message.edit_caption(caption="↩️ Убрано из пройденных")
+        else:
+            await call.message.edit_text("↩️ Убрано из пройденных")
     except Exception:
         pass
     await call.answer("Убрано")
@@ -486,6 +556,7 @@ async def replace_start(message: Message):
     uid = message.from_user.id
     ADD.pop(uid, None)
     REPL.pop(uid, None)
+    BULK_ADD.discard(uid)
     groups = await passed_groups()
     if not groups:
         await message.answer("Пройденных пока нет. Ссылку можно менять у пройденных отзывов.")
@@ -525,7 +596,6 @@ async def replace_pick(call: CallbackQuery):
 # ---------- проверка скрина (бесплатный OCR.space) ----------
 
 def pick_image(message: Message):
-    """(file_id, размер) картинки из фото или файла-картинки."""
     if message.photo:
         ok = [p for p in message.photo if (p.file_size or 0) <= OCR_MAX_BYTES]
         p = ok[-1] if ok else message.photo[0]
@@ -555,7 +625,6 @@ async def ocr_space(image: bytes) -> str:
 
 
 def find_in_text(blob: str, rows: list) -> list:
-    """Какие отзывы из базы встречаются в распознанном тексте скрина."""
     words = set(blob.split())
     sm = SequenceMatcher(None, autojunk=False)
     sm.set_seq2(blob)
@@ -563,7 +632,7 @@ def find_in_text(blob: str, rows: list) -> list:
     for rid, text, tn, passed, was_passed in rows:
         tw = tn.split()
         if len(tw) < 5:
-            continue  # слишком короткие отзывы легко спутать
+            continue
         if sum(1 for w in tw if w in words) / len(tw) < 0.6:
             continue
         sm.set_seq1(tn)
@@ -661,6 +730,7 @@ async def scan_start(message: Message):
         return
     ADD.pop(uid, None)
     REPL.pop(uid, None)
+    BULK_ADD.discard(uid)
     CHECK[uid] = {"_t": time.time()}
     await message.answer(
         "Присылай скрин со страницей отзывов, по одному (можно несколько подряд). "
@@ -712,6 +782,9 @@ async def on_message(message: Message):
     raw = (message.text or message.caption or "").strip()
     if raw.startswith("/") and not message.photo:
         return
+    if uid in BULK_ADD and raw:
+        await bulk_save_texts(message, raw)
+        return
     link = extract_link(message)
 
     rp = get_repl(uid)
@@ -744,7 +817,7 @@ async def on_message(message: Message):
 
     data = get_add(uid)
     if data is None and (message.photo or link):
-        data = new_add(uid)      # скрин или ссылка сами включают добавление
+        data = new_add(uid)
 
     if data is None:
         await search(message, raw)
