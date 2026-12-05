@@ -50,6 +50,7 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 URL_RE = re.compile(r"https?://\S+")
 MATCH_THRESHOLD = 0.90   # насколько текст должен совпасть, чтобы считать отзыв найденным
 ADD_TTL = 900            # режим добавления сам выключается через 15 минут
+BATCH_WAIT = 0.6         # окно сбора быстрой пачки «ссылка + текст + скрин» от автоответчика
 
 BTN_PASSED = "✅ Пройденные"
 BTN_RESET = "🔄 Сбросить пройденные"
@@ -68,6 +69,17 @@ PENDING_TEXT: dict[tuple, str] = {}    # (chat_id, message_id) -> ненайде
 REPL: dict[int, dict] = {}             # user_id -> какую ссылку меняем
 REPL_LISTS: dict[int, list] = {}       # user_id -> список ссылок, показанный кнопками
 CHECK: dict[int, dict] = {}            # user_id -> режим «проверить скрин»
+
+USER_LOCKS: dict[int, asyncio.Lock] = {}
+BATCH_BUFFERS: dict[int, dict] = {}
+
+
+def get_user_lock(uid: int) -> asyncio.Lock:
+    lock = USER_LOCKS.get(uid)
+    if lock is None:
+        lock = asyncio.Lock()
+        USER_LOCKS[uid] = lock
+    return lock
 
 
 def kb() -> ReplyKeyboardMarkup:
@@ -260,16 +272,30 @@ async def save_review(message: Message, data: dict):
     if old_photo and old_photo != "no_photo":
         await message.answer_photo(old_photo, caption=f"{note}\n🔗 {old_link}"[:1024], reply_markup=kb())
     else:
-        await message.answer(f"{note}\n🔗 {old_link}", reply_markup=kb(), link_preview_options=LinkPreviewOptions(is_disabled=True))
+        await message.answer(
+            f"{note}\n🔗 {old_link}",
+            reply_markup=kb(),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
 
 
-async def collect(message: Message, uid: int, data: dict, raw: str, link):
-    if message.photo:
-        data["photo"] = message.photo[-1].file_id
-    if link:
+async def apply_item_to_add(message: Message, uid: int, raw: str, link, photo_id):
+    # Если пришло новое фото или новая ссылка, а предыдущая тройка уже собрана — сохраняем её сначала
+    cur = get_add(uid)
+    if cur and all(k in cur for k in ("photo", "text", "link")) and (photo_id or link):
+        finished = dict(cur)
+        ADD.pop(uid, None)
+        await save_review(message, finished)
+        cur = None
+
+    data = cur if cur is not None else new_add(uid)
+    if photo_id:
+        data["photo"] = photo_id
+    elif link:
         data["link"] = link
     elif raw:
         data["text"] = raw
+
     data["_t"] = time.time()
 
     missing = []
@@ -283,8 +309,57 @@ async def collect(message: Message, uid: int, data: dict, raw: str, link):
         await message.answer("Принял. Осталось: " + ", ".join(missing), reply_markup=kb())
         return
 
+    finished = dict(data)
     ADD.pop(uid, None)
-    await save_review(message, data)
+    await save_review(message, finished)
+
+
+async def flush_batch(uid: int):
+    await asyncio.sleep(BATCH_WAIT)
+    async with get_user_lock(uid):
+        buf = BATCH_BUFFERS.pop(uid, None)
+        if not buf or not buf["items"]:
+            return
+        last_msg = buf["last_msg"]
+        # Если в пачке есть фото + ссылка + текст — собираем их без потери любого из элементов
+        photo_id = None
+        link_val = None
+        texts = []
+        for raw, link, pid in buf["items"]:
+            if pid:
+                photo_id = pid
+            if link:
+                link_val = link
+            elif raw:
+                texts.append(raw)
+
+        if photo_id or link_val or get_add(uid) is not None:
+            data = get_add(uid) or new_add(uid)
+            if photo_id:
+                data["photo"] = photo_id
+            if link_val:
+                data["link"] = link_val
+            if texts:
+                data["text"] = "\n".join(texts)
+            data["_t"] = time.time()
+
+            missing = []
+            if "photo" not in data:
+                missing.append("скрин")
+            if "text" not in data:
+                missing.append("текст")
+            if "link" not in data:
+                missing.append("ссылку")
+            if missing:
+                await last_msg.answer("Принял. Осталось: " + ", ".join(missing), reply_markup=kb())
+                return
+
+            finished = dict(data)
+            ADD.pop(uid, None)
+            await save_review(last_msg, finished)
+        else:
+            for raw, link, pid in buf["items"]:
+                await apply_item_to_add(last_msg, uid, raw, link, pid)
 
 
 # ---------- поиск ----------
@@ -403,6 +478,7 @@ async def cancel(message: Message):
     REPL.pop(message.from_user.id, None)
     CHECK.pop(message.from_user.id, None)
     BULK_ADD.discard(message.from_user.id)
+    BATCH_BUFFERS.pop(message.from_user.id, None)
     await message.answer("Отменено. Снова в режиме поиска.", reply_markup=kb())
 
 
@@ -461,7 +537,11 @@ async def unpass_list(message: Message):
         if photo and photo != "no_photo":
             await message.answer_photo(photo, caption=f"🔗 {link}\n\n{snippet}"[:1024], reply_markup=markup)
         else:
-            await message.answer(f"🔗 {link}\n\n{snippet}", reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
+            await message.answer(
+                f"🔗 {link}\n\n{snippet}",
+                reply_markup=markup,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
         await asyncio.sleep(0.3)
 
 
@@ -815,14 +895,19 @@ async def on_message(message: Message):
             await message.answer("Жду скрин. Или нажми «❌ Отмена».")
         return
 
-    data = get_add(uid)
-    if data is None and (message.photo or link):
-        data = new_add(uid)
+    photo_id = message.photo[-1].file_id if message.photo else None
+    if get_add(uid) is not None or photo_id or link:
+        buf = BATCH_BUFFERS.get(uid)
+        if buf is None:
+            buf = {"items": [], "last_msg": message, "task": None}
+            BATCH_BUFFERS[uid] = buf
+        buf["items"].append((raw, link, photo_id))
+        buf["last_msg"] = message
+        if buf["task"] is None or buf["task"].done():
+            buf["task"] = asyncio.create_task(flush_batch(uid))
+        return
 
-    if data is None:
-        await search(message, raw)
-    else:
-        await collect(message, uid, data, raw, link)
+    await search(message, raw)
 
 
 async def main():
