@@ -50,7 +50,7 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 URL_RE = re.compile(r"https?://\S+")
 MATCH_THRESHOLD = 0.90   # насколько текст должен совпасть, чтобы считать отзыв найденным
 ADD_TTL = 900            # режим добавления сам выключается через 15 минут
-BATCH_WAIT = 0.6         # окно сбора быстрой пачки «ссылка + текст + скрин» от автоответчика
+BATCH_WAIT = 0.8         # окно сбора быстрой пачки «ссылка + текст + скрин» от автоответчика
 
 BTN_PASSED = "✅ Пройденные"
 BTN_RESET = "🔄 Сбросить пройденные"
@@ -97,7 +97,8 @@ def kb() -> ReplyKeyboardMarkup:
 # ---------- вспомогательное ----------
 
 def norm(s: str) -> str:
-    s = re.sub(r"[^\w\s]", "", s.lower())
+    s = (s or "").lower().replace("ё", "е")
+    s = re.sub(r"[^\w\s]", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -280,7 +281,6 @@ async def save_review(message: Message, data: dict):
 
 
 async def apply_item_to_add(message: Message, uid: int, raw: str, link, photo_id):
-    # Если пришло новое фото или новая ссылка, а предыдущая тройка уже собрана — сохраняем её сначала
     cur = get_add(uid)
     if cur and all(k in cur for k in ("photo", "text", "link")) and (photo_id or link):
         finished = dict(cur)
@@ -321,7 +321,6 @@ async def flush_batch(uid: int):
         if not buf or not buf["items"]:
             return
         last_msg = buf["last_msg"]
-        # Если в пачке есть фото + ссылка + текст — собираем их без потери любого из элементов
         photo_id = None
         link_val = None
         texts = []
@@ -686,11 +685,35 @@ def pick_image(message: Message):
     return None, 0
 
 
+def compress_image_to_limit(raw_bytes: bytes, max_bytes: int) -> bytes:
+    if len(raw_bytes) <= max_bytes:
+        return raw_bytes
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        for scale in (0.85, 0.7, 0.55, 0.4):
+            w = max(400, int(im.width * scale))
+            h = max(400, int(im.height * scale))
+            resized = im.resize((w, h), Image.Resampling.LANCZOS)
+            for q in (80, 65, 50):
+                out = io.BytesIO()
+                resized.save(out, format="JPEG", quality=q, optimize=True)
+                data = out.getvalue()
+                if len(data) <= max_bytes:
+                    return data
+    except Exception:
+        pass
+    return raw_bytes
+
+
 async def ocr_space(image: bytes) -> str:
+    payload = compress_image_to_limit(image, OCR_MAX_BYTES)
     form = aiohttp.FormData()
-    form.add_field("file", image, filename="screen.jpg", content_type="image/jpeg")
+    form.add_field("file", payload, filename="screen.jpg", content_type="image/jpeg")
+    form.add_field("language", "rus")
     form.add_field("OCREngine", "2")
     form.add_field("scale", "true")
+    form.add_field("detectOrientation", "true")
     timeout = aiohttp.ClientTimeout(total=90)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(
@@ -704,20 +727,31 @@ async def ocr_space(image: bytes) -> str:
     return " ".join(r.get("ParsedText", "") for r in results)
 
 
+def _word_hit(w: str, blob_words: list, blob_set: set) -> bool:
+    if w in blob_set:
+        return True
+    if len(w) < 4:
+        return False
+    for bw in blob_words:
+        if abs(len(bw) - len(w)) > 2:
+            continue
+        if SequenceMatcher(None, w, bw, autojunk=False).quick_ratio() >= 0.78:
+            return True
+    return False
+
+
 def find_in_text(blob: str, rows: list) -> list:
-    words = set(blob.split())
-    sm = SequenceMatcher(None, autojunk=False)
-    sm.set_seq2(blob)
+    blob_words = blob.split()
+    blob_set = set(blob_words)
     found = []
     for rid, text, tn, passed, was_passed in rows:
-        tw = tn.split()
-        if len(tw) < 5:
+        tn_clean = norm(text) or tn
+        tw = [w for w in tn_clean.split() if len(w) >= 2]
+        if len(tw) < 3:
             continue
-        if sum(1 for w in tw if w in words) / len(tw) < 0.6:
-            continue
-        sm.set_seq1(tn)
-        cover = sum(b.size for b in sm.get_matching_blocks() if b.size >= 4) / len(tn)
-        if cover >= 0.7:
+        hits = sum(1 for w in tw if _word_hit(w, blob_words, blob_set))
+        ratio = hits / len(tw)
+        if ratio >= 0.58:
             found.append((rid, text, passed, was_passed))
     return found
 
@@ -741,10 +775,9 @@ async def scan_screen(message: Message):
     file_id, size = pick_image(message)
     if not file_id:
         return
-    if size > OCR_MAX_BYTES:
+    if size > OCR_MAX_BYTES * 4:
         await message.answer(
-            "Скрин больше 1 МБ, бесплатный OCR его не примет. "
-            "Пришли обычным фото (не файлом) или обрежь скрин."
+            "Скрин слишком большой даже для сжатия. Пришли обычным фото или обрежь скрин."
         )
         return
     await message.answer("🔍 Читаю скрин…")
