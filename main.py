@@ -50,7 +50,7 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 URL_RE = re.compile(r"https?://\S+")
 MATCH_THRESHOLD = 0.90   # насколько текст должен совпасть, чтобы считать отзыв найденным
 ADD_TTL = 900            # режим добавления сам выключается через 15 минут
-BATCH_WAIT = 0.8         # окно сбора быстрой пачки «ссылка + текст + скрин» от автоответчика
+BATCH_WAIT = 1.8         # ждём 1.8 сек тишины после последнего сообщения в пачке
 
 BTN_PASSED = "✅ Пройденные"
 BTN_RESET = "🔄 Сбросить пройденные"
@@ -315,7 +315,11 @@ async def apply_item_to_add(message: Message, uid: int, raw: str, link, photo_id
 
 
 async def flush_batch(uid: int):
-    await asyncio.sleep(BATCH_WAIT)
+    try:
+        await asyncio.sleep(BATCH_WAIT)
+    except asyncio.CancelledError:
+        return
+
     async with get_user_lock(uid):
         buf = BATCH_BUFFERS.pop(uid, None)
         if not buf or not buf["items"]:
@@ -477,7 +481,9 @@ async def cancel(message: Message):
     REPL.pop(message.from_user.id, None)
     CHECK.pop(message.from_user.id, None)
     BULK_ADD.discard(message.from_user.id)
-    BATCH_BUFFERS.pop(message.from_user.id, None)
+    buf = BATCH_BUFFERS.pop(message.from_user.id, None)
+    if buf and buf.get("task") and not buf["task"].done():
+        buf["task"].cancel()
     await message.answer("Отменено. Снова в режиме поиска.", reply_markup=kb())
 
 
@@ -929,15 +935,16 @@ async def on_message(message: Message):
         return
 
     photo_id = message.photo[-1].file_id if message.photo else None
-    if get_add(uid) is not None or photo_id or link:
+    if uid in BATCH_BUFFERS or get_add(uid) is not None or photo_id or link:
         buf = BATCH_BUFFERS.get(uid)
         if buf is None:
             buf = {"items": [], "last_msg": message, "task": None}
             BATCH_BUFFERS[uid] = buf
         buf["items"].append((raw, link, photo_id))
         buf["last_msg"] = message
-        if buf["task"] is None or buf["task"].done():
-            buf["task"] = asyncio.create_task(flush_batch(uid))
+        if buf["task"] is not None and not buf["task"].done():
+            buf["task"].cancel()
+        buf["task"] = asyncio.create_task(flush_batch(uid))
         return
 
     await search(message, raw)
