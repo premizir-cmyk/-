@@ -50,7 +50,7 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 URL_RE = re.compile(r"https?://\S+")
 MATCH_THRESHOLD = 0.90   # насколько текст должен совпасть, чтобы считать отзыв найденным
 ADD_TTL = 900            # режим добавления сам выключается через 15 минут
-BATCH_WAIT = 1.8         # ждём 1.8 сек тишины после последнего сообщения в пачке
+BATCH_WAIT = 2.0         # ждём 2.0 сек тишины после последнего сообщения в пачке
 
 BTN_PASSED = "✅ Пройденные"
 BTN_RESET = "🔄 Сбросить пройденные"
@@ -210,6 +210,17 @@ def new_add(uid: int) -> dict:
     return ADD[uid]
 
 
+def missing_fields(data: dict) -> list[str]:
+    missing = []
+    if "text" not in data:
+        missing.append("текст")
+    if "photo" not in data:
+        missing.append("скрин")
+    if "link" not in data:
+        missing.append("ссылку")
+    return missing
+
+
 async def bulk_save_texts(message: Message, raw_block: str):
     """Заливка пачки текстов без скрина и ссылки."""
     blocks = [b.strip() for b in raw_block.split("\n\n") if b.strip()]
@@ -266,7 +277,7 @@ async def save_review(message: Message, data: dict):
         return
     old_photo, old_link, passed, was_passed = row
     note = (
-        "⚠️ Уже был в пройденных, не сохранил."
+        "⚠️ Такой текст уже есть в базе (был в пройденных), не сохранил."
         if passed or was_passed
         else "⚠️ Такой текст уже есть в базе, не сохранил."
     )
@@ -291,20 +302,14 @@ async def apply_item_to_add(message: Message, uid: int, raw: str, link, photo_id
     data = cur if cur is not None else new_add(uid)
     if photo_id:
         data["photo"] = photo_id
-    elif link:
+    if link:
         data["link"] = link
     elif raw:
         data["text"] = raw
 
     data["_t"] = time.time()
 
-    missing = []
-    if "photo" not in data:
-        missing.append("скрин")
-    if "text" not in data:
-        missing.append("текст")
-    if "link" not in data:
-        missing.append("ссылку")
+    missing = missing_fields(data)
     if missing:
         await message.answer("Принял. Осталось: " + ", ".join(missing), reply_markup=kb())
         return
@@ -336,33 +341,32 @@ async def flush_batch(uid: int):
             elif raw:
                 texts.append(raw)
 
-        if photo_id or link_val or get_add(uid) is not None:
-            data = get_add(uid) or new_add(uid)
-            if photo_id:
-                data["photo"] = photo_id
-            if link_val:
-                data["link"] = link_val
-            if texts:
-                data["text"] = "\n".join(texts)
-            data["_t"] = time.time()
-
-            missing = []
-            if "photo" not in data:
-                missing.append("скрин")
-            if "text" not in data:
-                missing.append("текст")
-            if "link" not in data:
-                missing.append("ссылку")
-            if missing:
-                await last_msg.answer("Принял. Осталось: " + ", ".join(missing), reply_markup=kb())
-                return
-
+        data = get_add(uid)
+        if data and all(k in data for k in ("photo", "text", "link")) and (photo_id or link_val):
             finished = dict(data)
             ADD.pop(uid, None)
             await save_review(last_msg, finished)
-        else:
-            for raw, link, pid in buf["items"]:
-                await apply_item_to_add(last_msg, uid, raw, link, pid)
+            data = None
+
+        if data is None:
+            data = new_add(uid)
+
+        if photo_id:
+            data["photo"] = photo_id
+        if link_val:
+            data["link"] = link_val
+        if texts:
+            data["text"] = "\n".join(texts)
+        data["_t"] = time.time()
+
+        missing = missing_fields(data)
+        if missing:
+            await last_msg.answer("Принял. Осталось: " + ", ".join(missing), reply_markup=kb())
+            return
+
+        finished = dict(data)
+        ADD.pop(uid, None)
+        await save_review(last_msg, finished)
 
 
 # ---------- поиск ----------
@@ -439,8 +443,7 @@ async def start(message: Message):
         "Привет! Как пользоваться:\n\n"
         "• Найти отзыв: отправь его текст — пришлю скрин и ссылку, отзыв попадёт в пройденные.\n"
         "• /bulk_add — массово залить тексты без скрина и ссылки.\n"
-        "• Добавить: пришли скрин и ссылку (каждое отдельным сообщением), потом текст. "
-        "Или начни с текста: если его нет в базе, нажми «➕ Добавить этот текст».\n"
+        "• Добавить: пришли ссылку или скрин (или нажми «➕ Добавить») — бот сразу перейдёт в режим ожидания остальных данных.\n"
         "• «✅ Пройденные» — список по ссылкам.\n"
         "• «📊 Отчёт» — ссылка и сколько отзывов пришло.\n"
         "• «🔗 Заменить ссылку» — поменять ссылку у отзывов.\n"
@@ -935,6 +938,11 @@ async def on_message(message: Message):
         return
 
     photo_id = message.photo[-1].file_id if message.photo else None
+
+    # Как только пришла ссылка или скрин — сразу открываем режим ожидания остальных полей
+    if (photo_id or link) and get_add(uid) is None:
+        new_add(uid)
+
     if uid in BATCH_BUFFERS or get_add(uid) is not None or photo_id or link:
         buf = BATCH_BUFFERS.get(uid)
         if buf is None:
