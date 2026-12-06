@@ -736,31 +736,43 @@ async def ocr_space(image: bytes) -> str:
     return " ".join(r.get("ParsedText", "") for r in results)
 
 
-def _word_hit(w: str, blob_words: list, blob_set: set) -> bool:
+def _word_hit(w: str, by_first: dict[str, list[str]], blob_set: set[str]) -> bool:
     if w in blob_set:
         return True
     if len(w) < 4:
         return False
-    for bw in blob_words:
+    candidates = by_first.get(w[0]) or []
+    for bw in candidates:
         if abs(len(bw) - len(w)) > 2:
             continue
-        if SequenceMatcher(None, w, bw, autojunk=False).quick_ratio() >= 0.78:
+        if SequenceMatcher(None, w, bw, autojunk=False).quick_ratio() >= 0.75:
             return True
     return False
 
 
 def find_in_text(blob: str, rows: list) -> list:
-    blob_words = blob.split()
+    blob_words = [w for w in blob.split() if len(w) >= 2 and not w.isdigit()]
+    if not blob_words:
+        return []
     blob_set = set(blob_words)
+    by_first: dict[str, list[str]] = {}
+    for bw in blob_set:
+        by_first.setdefault(bw[0], []).append(bw)
+
     found = []
     for rid, text, tn, passed, was_passed in rows:
         tn_clean = norm(text) or tn
-        tw = [w for w in tn_clean.split() if len(w) >= 2]
+        tw = [w for w in tn_clean.split() if len(w) >= 2 and not w.isdigit()]
         if len(tw) < 3:
             continue
-        hits = sum(1 for w in tw if _word_hit(w, blob_words, blob_set))
+        hits = sum(1 for w in tw if _word_hit(w, by_first, blob_set))
         ratio = hits / len(tw)
-        if ratio >= 0.58:
+
+        long_words = [w for w in tw if len(w) >= 4]
+        long_hits = sum(1 for w in long_words if _word_hit(w, by_first, blob_set))
+        long_ratio = (long_hits / len(long_words)) if long_words else ratio
+
+        if ratio >= 0.52 and long_ratio >= 0.45:
             found.append((rid, text, passed, was_passed))
     return found
 
@@ -801,6 +813,7 @@ async def scan_screen(message: Message):
 
     blob = norm(text)
     if len(blob) < 30:
+        logging.info("OCR short blob: %r", blob)
         await message.answer("Текст на скрине не прочитался. Пришли скрин покрупнее и чётче.")
         return
 
@@ -820,6 +833,7 @@ async def scan_screen(message: Message):
     already = [f for f in found if f[2]]
     earlier = [f for f in found if not f[2] and f[3]]
     if not found:
+        logging.info("OCR no match; blob=%s", blob[:500])
         await message.answer(
             "Твоих отзывов на скрине не нашёл. Если текст мелкий, пришли скрин покрупнее."
         )
@@ -939,7 +953,6 @@ async def on_message(message: Message):
 
     photo_id = message.photo[-1].file_id if message.photo else None
 
-    # Как только пришла ссылка или скрин — сразу открываем режим ожидания остальных полей
     if (photo_id or link) and get_add(uid) is None:
         new_add(uid)
 
