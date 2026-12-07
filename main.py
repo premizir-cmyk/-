@@ -685,8 +685,7 @@ async def replace_pick(call: CallbackQuery):
 
 def pick_image(message: Message):
     if message.photo:
-        ok = [p for p in message.photo if (p.file_size or 0) <= OCR_MAX_BYTES]
-        p = ok[-1] if ok else message.photo[0]
+        p = message.photo[-1]  # самое крупное; сжатие сделает compress_image_to_limit
         return p.file_id, (p.file_size or 0)
     d = message.document
     if d and (d.mime_type or "").startswith("image/"):
@@ -715,12 +714,20 @@ def compress_image_to_limit(raw_bytes: bytes, max_bytes: int) -> bytes:
     return raw_bytes
 
 
-async def ocr_space(image: bytes) -> str:
-    payload = compress_image_to_limit(image, OCR_MAX_BYTES)
+def sniff_mime(b: bytes) -> tuple[str, str]:
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", "screen.png"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp", "screen.webp"
+    return "image/jpeg", "screen.jpg"
+
+
+async def _ocr_request(payload: bytes, engine: str) -> str:
+    mime, fname = sniff_mime(payload)
     form = aiohttp.FormData()
-    form.add_field("file", payload, filename="screen.jpg", content_type="image/jpeg")
+    form.add_field("file", payload, filename=fname, content_type=mime)
     form.add_field("language", "rus")
-    form.add_field("OCREngine", "2")
+    form.add_field("OCREngine", engine)
     form.add_field("scale", "true")
     form.add_field("detectOrientation", "true")
     timeout = aiohttp.ClientTimeout(total=90)
@@ -728,7 +735,13 @@ async def ocr_space(image: bytes) -> str:
         async with session.post(
             "https://api.ocr.space/parse/image", data=form, headers={"apikey": OCR_API_KEY}
         ) as resp:
-            data = await resp.json(content_type=None)
+            raw = await resp.text()
+            try:
+                data = await resp.json(content_type=None)
+            except Exception:
+                raise RuntimeError(f"OCR вернул не JSON (HTTP {resp.status}): {raw[:150]}")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"OCR ответил: {str(data)[:150]}")
     if data.get("IsErroredOnProcessing"):
         err = data.get("ErrorMessage")
         raise RuntimeError(", ".join(err) if isinstance(err, list) else str(err))
@@ -736,43 +749,49 @@ async def ocr_space(image: bytes) -> str:
     return " ".join(r.get("ParsedText", "") for r in results)
 
 
-def _word_hit(w: str, by_first: dict[str, list[str]], blob_set: set[str]) -> bool:
-    if w in blob_set:
-        return True
-    if len(w) < 4:
-        return False
-    candidates = by_first.get(w[0]) or []
-    for bw in candidates:
-        if abs(len(bw) - len(w)) > 2:
+async def ocr_space(image: bytes) -> str:
+    payload = compress_image_to_limit(image, OCR_MAX_BYTES)
+    last_err = None
+    best = ""
+    for engine in ("2", "1"):
+        try:
+            txt = await _ocr_request(payload, engine)
+        except Exception as e:
+            last_err = e
             continue
-        if SequenceMatcher(None, w, bw, autojunk=False).quick_ratio() >= 0.75:
-            return True
-    return False
+        if len(norm(txt)) > len(norm(best)):
+            best = txt
+        if len(norm(best)) >= 30:
+            break
+    if not best and last_err:
+        raise last_err
+    return best
+
+
+def grams(s: str, n: int = 5, lead: bool = True, trail: bool = True) -> set:
+    s = (" " if lead else "") + s + (" " if trail else "")
+    if len(s) <= n:
+        return {s}
+    return {s[i:i + n] for i in range(len(s) - n + 1)}
 
 
 def find_in_text(blob: str, rows: list) -> list:
-    blob_words = [w for w in blob.split() if len(w) >= 2 and not w.isdigit()]
-    if not blob_words:
+    """Отзыв найден, если его символьные 5-граммы покрыты текстом скрина
+    (целиком) или покрыто начало (длинные отзывы на странице обрезаны «Ещё»)."""
+    if len(blob) < 30:
         return []
-    blob_set = set(blob_words)
-    by_first: dict[str, list[str]] = {}
-    for bw in blob_set:
-        by_first.setdefault(bw[0], []).append(bw)
-
+    blob_grams = grams(blob)
     found = []
     for rid, text, tn, passed, was_passed in rows:
-        tn_clean = norm(text) or tn
-        tw = [w for w in tn_clean.split() if len(w) >= 2 and not w.isdigit()]
-        if len(tw) < 3:
+        t = norm(text) or tn
+        if len(t) < 20:
             continue
-        hits = sum(1 for w in tw if _word_hit(w, by_first, blob_set))
-        ratio = hits / len(tw)
-
-        long_words = [w for w in tw if len(w) >= 4]
-        long_hits = sum(1 for w in long_words if _word_hit(w, by_first, blob_set))
-        long_ratio = (long_hits / len(long_words)) if long_words else ratio
-
-        if ratio >= 0.52 and long_ratio >= 0.45:
+        g_full = grams(t)
+        full = len(g_full & blob_grams) / len(g_full)
+        head = t[:90]
+        g_head = grams(head, trail=len(t) <= 90)
+        head_cov = len(g_head & blob_grams) / len(g_head)
+        if full >= 0.60 or head_cov >= 0.85:
             found.append((rid, text, passed, was_passed))
     return found
 
@@ -793,6 +812,12 @@ def snip(text: str, n: int = 70) -> str:
 
 
 async def scan_screen(message: Message):
+    # блокировка на пользователя: несколько скринов подряд идут по очереди
+    async with get_user_lock(message.from_user.id):
+        await _scan_screen(message)
+
+
+async def _scan_screen(message: Message):
     file_id, size = pick_image(message)
     if not file_id:
         return
