@@ -69,6 +69,8 @@ PENDING_TEXT: dict[tuple, str] = {}    # (chat_id, message_id) -> ненайде
 REPL: dict[int, dict] = {}             # user_id -> какую ссылку меняем
 REPL_LISTS: dict[int, list] = {}       # user_id -> список ссылок, показанный кнопками
 CHECK: dict[int, dict] = {}            # user_id -> режим «проверить скрин»
+PENDING_OVERWRITE: dict[int, dict] = {}  # токен -> {"rid": id старой записи, "data": новые данные}
+_ow_counter = 0
 
 USER_LOCKS: dict[int, asyncio.Lock] = {}
 BATCH_BUFFERS: dict[int, dict] = {}
@@ -256,6 +258,7 @@ async def bulk_save_texts(message: Message, raw_block: str):
 
 
 async def save_review(message: Message, data: dict):
+    global _ow_counter
     text, photo, link = data["text"], data["photo"], data["link"]
     tn = norm(text)
     if not tn:
@@ -263,32 +266,88 @@ async def save_review(message: Message, data: dict):
         return
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT photo, link, passed, was_passed FROM reviews WHERE text_norm = ?", (tn,)
+            "SELECT id, text_norm, photo, link, passed, was_passed FROM reviews"
         )
-        row = await cur.fetchone()
-        if row is None:
+        rows = await cur.fetchall()
+        dup = None
+        for rid, rtn, rphoto, rlink, rpassed, rwas in rows:
+            score = similarity(tn, rtn)
+            if score >= MATCH_THRESHOLD and (dup is None or score > dup[0]):
+                dup = (score, rid, rphoto, rlink, rpassed, rwas)
+        if dup is None:
             await db.execute(
                 "INSERT INTO reviews (text, text_norm, photo, link) VALUES (?, ?, ?, ?)",
                 (text, tn, photo, link),
             )
             await db.commit()
-    if row is None:
+    if dup is None:
         await message.answer(f"✅ Сохранено в базу.\n«{text[:80]}»", reply_markup=kb())
         return
-    old_photo, old_link, passed, was_passed = row
+
+    _, rid, old_photo, old_link, passed, was_passed = dup
     note = (
-        "⚠️ Такой текст уже есть в базе (был в пройденных), не сохранил."
+        "⚠️ Такой отзыв уже есть в базе (был в пройденных)."
         if passed or was_passed
-        else "⚠️ Такой текст уже есть в базе, не сохранил."
+        else "⚠️ Такой отзыв уже есть в базе."
     )
+    _ow_counter += 1
+    token = _ow_counter
+    if len(PENDING_OVERWRITE) > 100:
+        PENDING_OVERWRITE.pop(next(iter(PENDING_OVERWRITE)))
+    PENDING_OVERWRITE[token] = {"rid": rid, "data": {"text": text, "photo": photo, "link": link}}
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(text="♻️ Перезаписать", callback_data=f"ow:{token}"),
+            InlineKeyboardButton(text="Оставить как было", callback_data=f"ow_no:{token}"),
+        ]]
+    )
+    body = f"{note}\n🔗 Сейчас: {old_link}\n🔗 Новая: {link}\n\nПерезаписать скрин, текст и ссылку на новые?"
     if old_photo and old_photo != "no_photo":
-        await message.answer_photo(old_photo, caption=f"{note}\n🔗 {old_link}"[:1024], reply_markup=kb())
+        await message.answer_photo(old_photo, caption=body[:1024], reply_markup=markup)
     else:
         await message.answer(
-            f"{note}\n🔗 {old_link}",
-            reply_markup=kb(),
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
+            body, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True)
         )
+
+
+@router.callback_query(F.data.startswith("ow:"))
+async def overwrite_yes(call: CallbackQuery):
+    token = int(call.data.split(":")[1])
+    item = PENDING_OVERWRITE.pop(token, None)
+    if not item:
+        await call.answer("Устарело, пришли данные заново", show_alert=True)
+        return
+    d = item["data"]
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE reviews SET text = ?, text_norm = ?, photo = ?, link = ? WHERE id = ?",
+            (d["text"], norm(d["text"]), d["photo"], d["link"], item["rid"]),
+        )
+        await db.commit()
+    msg = "♻️ Перезаписано: скрин, текст и ссылка обновлены."
+    try:
+        if call.message.photo:
+            await call.message.edit_caption(caption=msg)
+        else:
+            await call.message.edit_text(msg)
+    except Exception:
+        pass
+    await call.answer("Перезаписано")
+
+
+@router.callback_query(F.data.startswith("ow_no:"))
+async def overwrite_no(call: CallbackQuery):
+    token = int(call.data.split(":")[1])
+    PENDING_OVERWRITE.pop(token, None)
+    msg = "Оставил как было."
+    try:
+        if call.message.photo:
+            await call.message.edit_caption(caption=msg)
+        else:
+            await call.message.edit_text(msg)
+    except Exception:
+        pass
+    await call.answer()
 
 
 async def apply_item_to_add(message: Message, uid: int, raw: str, link, photo_id):
