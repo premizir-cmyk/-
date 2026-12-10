@@ -834,25 +834,68 @@ def grams(s: str, n: int = 5, lead: bool = True, trail: bool = True) -> set:
     return {s[i:i + n] for i in range(len(s) - n + 1)}
 
 
-def find_in_text(blob: str, rows: list) -> list:
-    """Отзыв найден, если его символьные 5-граммы покрыты текстом скрина
-    (целиком) или покрыто начало (длинные отзывы на странице обрезаны «Ещё»)."""
+HEAD_LEN = 110
+
+
+def find_in_text(blob: str, rows: list):
+    """Ищет отзывы базы на скрине. Возвращает (найденные, неоднозначные).
+
+    Отзыв найден, если на скрине покрыта большая часть его текста, либо
+    (для длинных, обрезанных «Ещё») его начало. Похожие отзывы с одинаковым
+    началом разделяются так: сначала берём тот, чей текст покрыт лучше, и
+    «съедаем» его кусок скрина, чтобы он не засчитался за соседей.
+    Если различить похожие отзывы нельзя, они идут в неоднозначные и не отмечаются.
+    """
     if len(blob) < 30:
-        return []
+        return [], []
     blob_grams = grams(blob)
-    found = []
+
+    cands = []
     for rid, text, tn, passed, was_passed in rows:
         t = norm(text) or tn
         if len(t) < 20:
             continue
         g_full = grams(t)
+        g_head = grams(t[:HEAD_LEN], trail=len(t) <= HEAD_LEN)
         full = len(g_full & blob_grams) / len(g_full)
-        head = t[:90]
-        g_head = grams(head, trail=len(t) <= 90)
-        head_cov = len(g_head & blob_grams) / len(g_head)
-        if full >= 0.60 or head_cov >= 0.85:
-            found.append((rid, text, passed, was_passed))
-    return found
+        head = len(g_head & blob_grams) / len(g_head)
+        if full >= 0.5 or head >= 0.75:
+            cands.append({
+                "row": (rid, text, passed, was_passed),
+                "g_full": g_full,
+                "g_head": g_head,
+            })
+
+    found = []
+    ambiguous = []
+    while cands:
+        scored = []
+        for c in cands:
+            c["full"] = len(c["g_full"] & blob_grams) / len(c["g_full"])
+            c["head"] = len(c["g_head"] & blob_grams) / len(c["g_head"])
+            if c["full"] >= 0.60 or c["head"] >= 0.85:
+                scored.append(c)
+        if not scored:
+            break
+        best = max(scored, key=lambda c: (c["full"] >= 0.60, c["full"], c["head"]))
+
+        if best["full"] >= 0.60:
+            found.append(best["row"])
+            blob_grams = blob_grams - best["g_full"]
+            cands.remove(best)
+            continue
+
+        # прошёл только по началу: если есть «близнецы» с таким же началом, не угадать
+        twins = [c for c in scored if c is not best and c["head"] >= 0.85]
+        if twins:
+            for c in [best] + twins:
+                ambiguous.append(c["row"])
+                cands.remove(c)
+        else:
+            found.append(best["row"])
+            blob_grams = blob_grams - best["g_head"]
+            cands.remove(best)
+    return found, ambiguous
 
 
 async def send_chunks(message: Message, lines: list):
@@ -904,7 +947,7 @@ async def _scan_screen(message: Message):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT id, text, text_norm, passed, was_passed FROM reviews")
         rows = await cur.fetchall()
-        found = find_in_text(blob, rows)
+        found, ambiguous = find_in_text(blob, rows)
         new = [f for f in found if not f[2] and not f[3]]
         for rid, *_ in new:
             await db.execute(
@@ -916,7 +959,7 @@ async def _scan_screen(message: Message):
 
     already = [f for f in found if f[2]]
     earlier = [f for f in found if not f[2] and f[3]]
-    if not found:
+    if not found and not ambiguous:
         logging.info("OCR no match; blob=%s", blob[:500])
         await message.answer(
             "Твоих отзывов на скрине не нашёл. Если текст мелкий, пришли скрин покрупнее."
@@ -933,6 +976,10 @@ async def _scan_screen(message: Message):
     if earlier:
         lines += ["", f"⏮ Были в прошлых отчётах, не отмечал: {len(earlier)}"]
         lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(earlier, 1)]
+    if ambiguous:
+        lines += ["", f"❓ Есть похожие отзывы, не понял какой из них на скрине, не отмечал: {len(ambiguous)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(ambiguous, 1)]
+        lines += ["Пришли скрин, где виден конец отзыва (раскрой «Ещё»), или найди текстом."]
     await send_chunks(message, lines)
 
 
