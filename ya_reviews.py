@@ -1,73 +1,150 @@
-"""Модуль для подключения к готовому боту (aiogram или telebot).
+"""Сбор отзывов организации с Яндекс Карт (Playwright).
 
-fetch_reviews(url)      -> список отзывов организации [{author, date, rating, text}]
-find_review(url, text)  -> найденный отзыв или None (сравнение по тексту)
-
-Функции синхронные. В aiogram вызывай так:
-    reviews = await asyncio.to_thread(fetch_reviews, url)
-В telebot можно вызывать напрямую (лучше в отдельном потоке).
+fetch_reviews(url, since=None) -> [{author, date, rating, text}]
+  url    — ссылка организации (длинная /maps/org/... или короткая /maps/-/...)
+  since  — datetime.date: вернуть только отзывы с этой даты и новее
+Функция синхронная, вызывай через asyncio.to_thread.
 """
 import os
 import re
+import subprocess
+import sys
 import threading
+from datetime import date, datetime, timedelta, timezone
 
+from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
-MAX_REVIEWS = 100
-CHROMIUM_PATH = os.getenv("CHROMIUM_PATH")  # нужен только для Termux
+MAX_REVIEWS = 300
+SYSTEM_CHROME = "/usr/bin/google-chrome-stable"
+MSK = timezone(timedelta(hours=3))
 _lock = threading.Lock()  # один браузер за раз, экономим память
 
-
-def reviews_url(url: str) -> str:
-    m = re.search(r"(https?://yandex\.[a-z]+/maps/org/[^/]+/\d+)", url)
-    if not m:
-        raise ValueError("Не похоже на ссылку организации на Яндекс Картах")
-    return m.group(1) + "/reviews/"
+MONTHS = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6,
+    "июля": 7, "августа": 8, "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
 
 
-def fetch_reviews(url: str, limit: int = MAX_REVIEWS) -> list[dict]:
+def today_msk() -> date:
+    return datetime.now(MSK).date()
+
+
+def parse_date_text(s: str, today: date | None = None) -> date | None:
+    """«14 декабря», «14 декабря 2025», «сегодня», «вчера» -> date."""
+    today = today or today_msk()
+    s = (s or "").lower().strip()
+    if "сегодня" in s:
+        return today
+    if "вчера" in s:
+        return today - timedelta(days=1)
+    m = re.search(r"(\d{1,2})\s+([а-я]+)(?:\s+(\d{4}))?", s)
+    if not m or m.group(2) not in MONTHS:
+        return None
+    day, month = int(m.group(1)), MONTHS[m.group(2)]
+    year = int(m.group(3)) if m.group(3) else today.year
+    try:
+        d = date(year, month, day)
+    except ValueError:
+        return None
+    if not m.group(3) and d > today:  # «14 декабря» без года, а такая дата ещё впереди
+        d = date(year - 1, month, day)
+    return d
+
+
+def _item_date(it, today: date) -> date | None:
+    meta = it.query_selector('meta[itemprop="datePublished"]')
+    if meta:
+        m = re.match(r"(\d{4})-(\d{2})-(\d{2})", meta.get_attribute("content") or "")
+        if m:
+            return date(int(m[1]), int(m[2]), int(m[3]))
+    el = it.query_selector(".business-review-view__date")
+    return parse_date_text(el.inner_text(), today) if el else None
+
+
+def _launch(p):
+    args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    exe = os.getenv("CHROMIUM_PATH") or (SYSTEM_CHROME if os.path.exists(SYSTEM_CHROME) else None)
+    if exe:
+        try:
+            return p.chromium.launch(headless=True, executable_path=exe, args=args)
+        except Exception:
+            pass
+    try:
+        return p.chromium.launch(headless=True, args=args)
+    except Exception:
+        # браузера Playwright нет — докачиваем и пробуем ещё раз
+        subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
+        return p.chromium.launch(headless=True, args=args)
+
+
+def _org_base(url: str) -> str | None:
+    m = re.search(r"(https?://yandex\.[a-z.]+/maps/org/[^/?#]+/\d+)", url)
+    return m.group(1) if m else None
+
+
+def _check_captcha(page):
+    if "captcha" in page.url.lower() or "вы не робот" in page.content().lower():
+        raise RuntimeError("Яндекс показал капчу")
+
+
+def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS) -> list[dict]:
+    today = today_msk()
     with _lock, sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            executable_path=CHROMIUM_PATH,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-        )
-        page = browser.new_page(locale="ru-RU")
-        page.goto(reviews_url(url), wait_until="domcontentloaded")
-        page.wait_for_selector(".business-review-view", timeout=20000)
+        browser = _launch(p)
+        try:
+            page = browser.new_page(locale="ru-RU")
+            page.set_default_timeout(30000)
 
-        prev = 0
-        for _ in range(60):
-            items = page.query_selector_all(".business-review-view")
-            if len(items) >= limit or len(items) == prev:
-                break
-            prev = len(items)
-            items[-1].scroll_into_view_if_needed()
-            page.wait_for_timeout(1200)
+            base = _org_base(url)
+            if not base:  # короткая ссылка: откроем и посмотрим, куда она привела
+                page.goto(url, wait_until="domcontentloaded")
+                page.wait_for_timeout(2500)
+                _check_captcha(page)
+                base = _org_base(page.url)
+                if not base:
+                    raise RuntimeError("не нашёл организацию по ссылке")
 
-        result = []
-        for it in page.query_selector_all(".business-review-view")[:limit]:
-            a = it.query_selector(".business-review-view__author-name")
-            b = it.query_selector(".business-review-view__body-text")
-            d = it.query_selector(".business-review-view__date")
-            result.append({
-                "author": a.inner_text().strip() if a else "",
-                "date": d.inner_text().strip() if d else "",
-                "rating": len(it.query_selector_all(".business-rating-badge-view__star._full")),
-                "text": b.inner_text().strip() if b else "",
-            })
-        browser.close()
-        return result
+            page.goto(base + "/reviews/?ranking=by_time", wait_until="domcontentloaded")
+            try:
+                page.wait_for_selector(".business-review-view", timeout=20000)
+            except PWTimeout:
+                _check_captcha(page)
+                return []  # отзывов нет
 
+            parsed: list[date | None] = []
+            prev, stale = 0, 0
+            for _ in range(150):
+                items = page.query_selector_all(".business-review-view")
+                n = len(items)
+                for i in range(len(parsed), n):
+                    parsed.append(_item_date(items[i], today))
+                if n >= limit:
+                    break
+                known = [d for d in parsed if d]
+                # список идёт от новых к старым — дошли до старше нужной даты, хватит
+                newest_first = all(known[i] >= known[i + 1] for i in range(len(known) - 1))
+                if since and newest_first and known and known[-1] < since:
+                    break
+                stale = stale + 1 if n == prev else 0
+                if stale >= 2:
+                    break
+                prev = n
+                items[-1].scroll_into_view_if_needed()
+                page.wait_for_timeout(1200)
 
-def _norm(s: str) -> str:
-    return re.sub(r"\W+", " ", s.lower()).strip()
-
-
-def find_review(url: str, text: str) -> dict | None:
-    """Ищет в отзывах организации отзыв с таким же текстом (по первым ~60 символам)."""
-    key = _norm(text)[:60]
-    for r in fetch_reviews(url):
-        if key and key in _norm(r["text"]):
-            return r
-    return None
+            result = []
+            for it, d in zip(page.query_selector_all(".business-review-view"), parsed):
+                if since and d and d < since:
+                    continue
+                a = it.query_selector(".business-review-view__author-name")
+                b = it.query_selector(".business-review-view__body-text")
+                result.append({
+                    "author": a.inner_text().strip() if a else "",
+                    "date": d,
+                    "rating": len(it.query_selector_all(".business-rating-badge-view__star._full")),
+                    "text": b.inner_text().strip() if b else "",
+                })
+            return result
+        finally:
+            browser.close()
