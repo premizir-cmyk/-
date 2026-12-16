@@ -1,6 +1,3 @@
-import subprocess, sys
-r = subprocess.run([sys.executable, "-c", "from playwright.sync_api import sync_playwright as s; p=s().start(); print('CHROME OK', p.chromium.launch(executable_path='/usr/bin/google-chrome-stable', args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu']).version)"], capture_output=True, text=True)
-print(r.stdout, r.stderr[-1500:], flush=True)
 """
 Телеграм-бот: база отзывов (скрин + текст + ссылка).
 
@@ -15,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import time
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 
 import aiohttp
@@ -32,6 +30,11 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
 )
+
+try:
+    import ya_reviews  # проверка по ссылкам (нужен playwright)
+except ImportError:
+    ya_reviews = None
 
 TOKEN = os.getenv("BOT_TOKEN", "")
 OCR_API_KEY = os.getenv("OCR_API_KEY", "")  # бесплатный ключ ocr.space (для «🔍 Проверить скрин»)
@@ -61,6 +64,7 @@ BTN_UNPASS = "↩️ Убрать из пройденных"
 BTN_REPORT = "📊 Отчёт"
 BTN_LINK = "🔗 Заменить ссылку"
 BTN_SCAN = "🔍 Проверить скрин"
+BTN_WEB = "🌐 Проверить по ссылкам"
 OCR_MAX_BYTES = 1_000_000  # лимит бесплатного OCR.space
 BTN_ADD = "➕ Добавить"
 BTN_CANCEL = "❌ Отмена"
@@ -72,6 +76,9 @@ PENDING_TEXT: dict[tuple, str] = {}    # (chat_id, message_id) -> ненайде
 REPL: dict[int, dict] = {}             # user_id -> какую ссылку меняем
 REPL_LISTS: dict[int, list] = {}       # user_id -> список ссылок, показанный кнопками
 CHECK: dict[int, dict] = {}            # user_id -> режим «проверить скрин»
+WEB: dict[int, dict] = {}              # user_id -> режим «проверить по ссылкам»
+WEB_LOCK = asyncio.Lock()              # один браузер за раз
+MSK = timezone(timedelta(hours=3))
 PENDING_OVERWRITE: dict[int, dict] = {}  # токен -> {"rid": id старой записи, "data": новые данные}
 _ow_counter = 0
 
@@ -92,6 +99,7 @@ def kb() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=BTN_PASSED), KeyboardButton(text=BTN_REPORT)],
             [KeyboardButton(text=BTN_UNPASS), KeyboardButton(text=BTN_LINK)],
+            [KeyboardButton(text=BTN_WEB)],
             [KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_RESET)],
             [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_CANCEL)],
         ],
@@ -510,6 +518,7 @@ async def start(message: Message):
         "• «📊 Отчёт» — ссылка и сколько отзывов пришло.\n"
         "• «🔗 Заменить ссылку» — поменять ссылку у отзывов.\n"
         "• «🔍 Проверить скрин» — пришли скрин страницы отзывов, найду твои и отмечу пройденными.\n"
+        "• «🌐 Проверить по ссылкам» — кинь ссылки Яндекс Карт и дату, сам открою отзывы и отмечу твои пройденными.\n"
         "• «↩️ Убрать из пройденных» — убрать отдельные.\n"
         "• «🔄 Сбросить пройденные» — начать новый отчёт.",
         reply_markup=kb(),
@@ -522,6 +531,7 @@ async def bulk_add_start(message: Message):
     ADD.pop(uid, None)
     REPL.pop(uid, None)
     CHECK.pop(uid, None)
+    web_drop(uid)
     BULK_ADD.add(uid)
     await message.answer(
         "Режим массовой заливки текстов (без скрина и ссылки).\n"
@@ -535,6 +545,7 @@ async def bulk_add_start(message: Message):
 @router.message(F.text == BTN_ADD)
 async def add_mode(message: Message):
     BULK_ADD.discard(message.from_user.id)
+    web_drop(message.from_user.id)
     new_add(message.from_user.id)
     await message.answer("Режим добавления. Присылай скрин, ссылку и текст.", reply_markup=kb())
 
@@ -545,6 +556,7 @@ async def cancel(message: Message):
     ADD.pop(message.from_user.id, None)
     REPL.pop(message.from_user.id, None)
     CHECK.pop(message.from_user.id, None)
+    web_drop(message.from_user.id)
     BULK_ADD.discard(message.from_user.id)
     buf = BATCH_BUFFERS.pop(message.from_user.id, None)
     if buf and buf.get("task") and not buf["task"].done():
@@ -707,6 +719,7 @@ async def replace_start(message: Message):
     ADD.pop(uid, None)
     REPL.pop(uid, None)
     BULK_ADD.discard(uid)
+    web_drop(uid)
     groups = await passed_groups()
     if not groups:
         await message.answer("Пройденных пока нет. Ссылку можно менять у пройденных отзывов.")
@@ -902,14 +915,15 @@ def find_in_text(blob: str, rows: list):
 
 
 async def send_chunks(message: Message, lines: list):
+    nop = LinkPreviewOptions(is_disabled=True)
     chunk = ""
     for line in lines:
         if len(chunk) + len(line) + 1 > 3800:
-            await message.answer(chunk)
+            await message.answer(chunk, link_preview_options=nop)
             chunk = ""
         chunk += line + "\n"
     if chunk.strip():
-        await message.answer(chunk)
+        await message.answer(chunk, link_preview_options=nop)
 
 
 def snip(text: str, n: int = 70) -> str:
@@ -1001,6 +1015,7 @@ async def scan_start(message: Message):
     ADD.pop(uid, None)
     REPL.pop(uid, None)
     BULK_ADD.discard(uid)
+    web_drop(uid)
     CHECK[uid] = {"_t": time.time()}
     await message.answer(
         "Присылай скрин со страницей отзывов, по одному (можно несколько подряд). "
@@ -1044,6 +1059,243 @@ async def restore(message: Message):
     await message.answer(f"✅ База восстановлена, записей: {await count_reviews()}")
 
 
+# ---------- проверка по ссылкам (Яндекс Карты) ----------
+
+def today_msk() -> date:
+    return datetime.now(MSK).date()
+
+
+def web_drop(uid: int):
+    wb = WEB.pop(uid, None)
+    if wb and wb.get("task") and not wb["task"].done():
+        wb["task"].cancel()
+
+
+def get_web(uid: int):
+    d = WEB.get(uid)
+    if d and time.time() - d["_t"] > ADD_TTL:
+        web_drop(uid)
+        return None
+    return d
+
+
+def extract_all_links(message: Message) -> list[str]:
+    raw = message.text or message.caption or ""
+    ents = list(message.entities or []) + list(message.caption_entities or [])
+    out = []
+    for e in ents:
+        if e.type == "text_link" and e.url:
+            out.append(e.url)
+        elif e.type == "url":
+            out.append(e.extract_from(raw))
+    out += URL_RE.findall(raw)
+    seen, res = set(), []
+    for u in out:
+        u = u.strip().rstrip(".,;)")
+        if u and u not in seen:
+            seen.add(u)
+            res.append(u)
+    return res
+
+
+def parse_user_date(raw: str):
+    t = (raw or "").strip().lower()
+    today = today_msk()
+    if t == "сегодня":
+        return today
+    if t == "вчера":
+        return today - timedelta(days=1)
+    m = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", t)
+    if not m:
+        return None
+    d, mo = int(m.group(1)), int(m.group(2))
+    y = int(m.group(3)) if m.group(3) else today.year
+    if y < 100:
+        y += 2000
+    try:
+        res = date(y, mo, d)
+    except ValueError:
+        return None
+    if not m.group(3) and res > today:
+        res = date(y - 1, mo, d)
+    return res
+
+
+@router.message(F.text == BTN_WEB)
+async def web_start(message: Message):
+    if ya_reviews is None:
+        await message.answer(
+            "Проверка по ссылкам недоступна: не установлен playwright. "
+            "Добавь его в requirements.txt и обнови бота."
+        )
+        return
+    uid = message.from_user.id
+    ADD.pop(uid, None)
+    REPL.pop(uid, None)
+    CHECK.pop(uid, None)
+    BULK_ADD.discard(uid)
+    web_drop(uid)
+    WEB[uid] = {"stage": "links", "links": [], "task": None, "_t": time.time()}
+    await message.answer(
+        "Скидывай ссылки на организации с Яндекс Карт: можно залпом, одним сообщением "
+        "или несколькими. Потом спрошу, с какой даты проверять.\n"
+        "Выйти: «❌ Отмена».",
+        reply_markup=kb(),
+    )
+
+
+async def web_ask_date(message: Message, uid: int):
+    try:
+        await asyncio.sleep(2.5)  # ждём, пока закончится залп ссылок
+    except asyncio.CancelledError:
+        return
+    wb = get_web(uid)
+    if not wb or not wb["links"]:
+        return
+    wb["stage"] = "date"
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Сегодня", callback_data="wd:0"),
+                InlineKeyboardButton(text="Со вчера", callback_data="wd:1"),
+            ],
+            [
+                InlineKeyboardButton(text="За 3 дня", callback_data="wd:3"),
+                InlineKeyboardButton(text="За 7 дней", callback_data="wd:7"),
+            ],
+            [InlineKeyboardButton(text="За 30 дней", callback_data="wd:30")],
+        ]
+    )
+    await message.answer(
+        f"Принял ссылок: {len(wb['links'])}.\n"
+        "С какой даты проверять отзывы? Нажми кнопку или напиши дату, например 12.12",
+        reply_markup=markup,
+    )
+
+
+async def web_on_message(message: Message, uid: int, wb: dict, raw: str):
+    urls = extract_all_links(message)
+    if urls:
+        for u in urls:
+            if u not in wb["links"]:
+                wb["links"].append(u)
+        wb["stage"] = "links"
+        wb["_t"] = time.time()
+        if wb.get("task") and not wb["task"].done():
+            wb["task"].cancel()
+        wb["task"] = asyncio.create_task(web_ask_date(message, uid))
+        return
+    if wb["stage"] == "date":
+        d = parse_user_date(raw)
+        if d:
+            await run_web_check(message, uid, d)
+            return
+        await message.answer("Не понял дату. Нажми кнопку или напиши, например, 12.12 или 12.12.2026")
+        return
+    await message.answer("Жду ссылки на организации. Или нажми «❌ Отмена».")
+
+
+@router.callback_query(F.data.startswith("wd:"))
+async def web_pick_date(call: CallbackQuery):
+    uid = call.from_user.id
+    wb = get_web(uid)
+    if not wb or wb["stage"] != "date":
+        await call.answer("Устарело, нажми «🌐 Проверить по ссылкам» заново", show_alert=True)
+        return
+    days = int(call.data.split(":")[1])
+    await call.answer()
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await run_web_check(call.message, uid, today_msk() - timedelta(days=days))
+
+
+async def run_web_check(message: Message, uid: int, since: date):
+    wb = WEB.pop(uid, None)
+    if not wb:
+        return
+    if wb.get("task") and not wb["task"].done():
+        wb["task"].cancel()
+    if WEB_LOCK.locked():
+        await message.answer("Сейчас идёт другая проверка, твоя начнётся после неё.")
+    async with WEB_LOCK:
+        try:
+            await _run_web_check(message, wb["links"], since)
+        except Exception as e:
+            logging.exception("web check")
+            await message.answer(f"Проверка прервалась: {e}")
+
+
+async def _run_web_check(message: Message, links: list, since: date):
+    status = await message.answer(
+        f"⏳ Проверяю ссылок: {len(links)}, отзывы с {since:%d.%m.%Y}. "
+        "Это может занять несколько минут."
+    )
+    per_link, new_all, already_all, earlier_all, amb_all, failed = [], [], [], [], [], []
+    for i, url in enumerate(links, 1):
+        if link_kind(url) != "Карты":
+            failed.append((url, "это не ссылка Яндекс Карт"))
+            continue
+        try:
+            revs = await asyncio.to_thread(ya_reviews.fetch_reviews, url, since)
+        except Exception as e:
+            logging.exception("fetch_reviews")
+            failed.append((url, str(e)[:120] or type(e).__name__))
+            continue
+
+        blob = norm(" ".join(r["text"] for r in revs if r["text"]))
+        found, amb, new = [], [], []
+        if blob:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute("SELECT id, text, text_norm, passed, was_passed FROM reviews")
+                rows = await cur.fetchall()
+                found, amb = find_in_text(blob, rows)
+                new = [f for f in found if not f[2] and not f[3]]
+                for rid, *_ in new:
+                    await db.execute(
+                        "UPDATE reviews SET passed = 1, was_passed = 1, "
+                        "passed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (rid,),
+                    )
+                await db.commit()
+        per_link.append((url, len(revs), len(found)))
+        new_all += new
+        already_all += [f for f in found if f[2]]
+        earlier_all += [f for f in found if not f[2] and f[3]]
+        amb_all += amb
+        try:
+            await status.edit_text(f"⏳ Проверено {i} из {len(links)}…")
+        except Exception:
+            pass
+
+    lines = [f"🌐 Проверка по ссылкам завершена (отзывы с {since:%d.%m.%Y})", ""]
+    for n, (url, total, mine) in enumerate(per_link, 1):
+        lines.append(f"{n}) {url}\n    отзывов на карте: {total}, твоих: {mine}")
+    if new_all:
+        lines += ["", f"✅ Отмечено пройденными: {len(new_all)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(new_all, 1)]
+    if already_all:
+        lines += ["", f"↩️ Уже были в пройденных: {len(already_all)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(already_all, 1)]
+    if earlier_all:
+        lines += ["", f"⏮ Были в прошлых отчётах, не отмечал: {len(earlier_all)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(earlier_all, 1)]
+    if amb_all:
+        lines += ["", f"❓ Есть похожие отзывы, не понял какой из них, не отмечал: {len(amb_all)}"]
+        lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(amb_all, 1)]
+    if failed:
+        lines += ["", f"⚠️ Не удалось проверить: {len(failed)}"]
+        lines += [f"{u}\n    {why}" for u, why in failed]
+    if not per_link and not failed:
+        lines.append("Ничего не проверено.")
+    try:
+        await status.delete()
+    except Exception:
+        pass
+    await send_chunks(message, lines)
+
+
 # ---------- все остальные сообщения ----------
 
 @router.message(F.text | F.photo)
@@ -1054,6 +1306,10 @@ async def on_message(message: Message):
         return
     if uid in BULK_ADD and raw:
         await bulk_save_texts(message, raw)
+        return
+    wb = get_web(uid)
+    if wb:
+        await web_on_message(message, uid, wb, raw)
         return
     link = extract_link(message)
 
