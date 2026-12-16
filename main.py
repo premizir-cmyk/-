@@ -1,6 +1,5 @@
 import subprocess, sys
-subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
-r = subprocess.run([sys.executable, "-c", "from playwright.sync_api import sync_playwright as s; p=s().start(); print('CHROMIUM OK', p.chromium.launch(args=['--no-sandbox']).version)"], capture_output=True, text=True)
+r = subprocess.run([sys.executable, "-c", "from playwright.sync_api import sync_playwright as s; p=s().start(); print('CHROME OK', p.chromium.launch(executable_path='/usr/bin/google-chrome-stable', args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu']).version)"], capture_output=True, text=True)
 print(r.stdout, r.stderr[-1500:], flush=True)
 """
 Телеграм-бот: база отзывов (скрин + текст + ссылка).
