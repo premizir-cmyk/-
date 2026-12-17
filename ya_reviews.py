@@ -60,14 +60,29 @@ def parse_date_text(s: str, today: date | None = None) -> date | None:
     return d
 
 
-def _item_date(it, today: date) -> date | None:
-    meta = it.query_selector('meta[itemprop="datePublished"]')
-    if meta:
-        m = re.match(r"(\d{4})-(\d{2})-(\d{2})", meta.get_attribute("content") or "")
-        if m:
-            return date(int(m[1]), int(m[2]), int(m[3]))
-    el = it.query_selector(".business-review-view__date")
-    return parse_date_text(el.inner_text(), today) if el else None
+def _date_from(meta: str, text: str, today: date) -> date | None:
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", meta or "")
+    if m:
+        return date(int(m[1]), int(m[2]), int(m[3]))
+    return parse_date_text(text, today)
+
+
+JS_ITEMS = """() => [...document.querySelectorAll('.business-review-view')].map(it => {
+  const q = s => it.querySelector(s);
+  const meta = q('meta[itemprop="datePublished"]');
+  return {
+    author: (q('.business-review-view__author-name') || {}).innerText || '',
+    text: (q('.business-review-view__body-text') || {}).innerText || '',
+    meta: meta ? (meta.getAttribute('content') || '') : '',
+    dateText: (q('.business-review-view__date') || {}).innerText || '',
+    rating: it.querySelectorAll('.business-rating-badge-view__star._full').length,
+  };
+})"""
+
+JS_SCROLL = """() => {
+  const l = document.querySelectorAll('.business-review-view');
+  if (l.length) l[l.length - 1].scrollIntoView({block: 'end'});
+}"""
 
 
 def _launch(p):
@@ -216,13 +231,13 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
                 _snapshot(page)
                 return []  # отзывов нет или вёрстка другая
 
+            data: list[dict] = []
             parsed: list[date | None] = []
             prev, stale = 0, 0
             for _ in range(150):
-                items = page.query_selector_all(".business-review-view")
-                n = len(items)
-                for i in range(len(parsed), n):
-                    parsed.append(_item_date(items[i], today))
+                data = page.evaluate(JS_ITEMS)  # читаем всё одним запросом, без «протухших» элементов
+                parsed = [_date_from(x["meta"], x["dateText"], today) for x in data]
+                n = len(data)
                 if n >= limit or time.monotonic() > deadline:
                     break
                 known = [d for d in parsed if d]
@@ -234,24 +249,22 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
                 if stale >= 2:
                     break
                 prev = n
-                items[-1].scroll_into_view_if_needed()
+                page.evaluate(JS_SCROLL)
                 page.wait_for_timeout(1200)
 
-            _log("собрано отзывов на странице:", len(parsed))
-            last_debug["seen"] = len(parsed)
+            _log("собрано отзывов на странице:", len(data))
+            last_debug["seen"] = len(data)
             known_dates = [d for d in parsed if d]
             last_debug["oldest"] = min(known_dates) if known_dates else None
             result = []
-            for it, d in zip(page.query_selector_all(".business-review-view"), parsed):
+            for x, d in zip(data, parsed):
                 if since and d and d < since:
                     continue
-                a = it.query_selector(".business-review-view__author-name")
-                b = it.query_selector(".business-review-view__body-text")
                 result.append({
-                    "author": a.inner_text().strip() if a else "",
+                    "author": x["author"].strip(),
                     "date": d,
-                    "rating": len(it.query_selector_all(".business-rating-badge-view__star._full")),
-                    "text": b.inner_text().strip() if b else "",
+                    "rating": x["rating"],
+                    "text": x["text"].strip(),
                 })
             return result
         finally:
