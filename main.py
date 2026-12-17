@@ -20,6 +20,7 @@ import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -1259,7 +1260,19 @@ async def _run_web_check(message: Message, links: list, since: date):
                         (rid,),
                     )
                 await db.commit()
-        per_link.append((url, len(revs), len(found)))
+        dbg = dict(getattr(ya_reviews, "last_debug", {}))
+        info = f"на странице найдено: {dbg.get('seen', '?')}"
+        if dbg.get("oldest"):
+            info += f", самый старый: {dbg['oldest']:%d.%m.%Y}"
+        per_link.append((url, len(revs), len(found), info))
+        if not dbg.get("seen") and dbg.get("screenshot"):
+            await message.answer_photo(
+                BufferedInputFile(dbg["screenshot"], filename="page.jpg"),
+                caption=(
+                    f"Что увидел браузер: {dbg.get('title', '')}\n"
+                    f"{dbg.get('page_url', '')}\n{dbg.get('classes', '')}"
+                )[:1000],
+            )
         new_all += new
         already_all += [f for f in found if f[2]]
         earlier_all += [f for f in found if not f[2] and f[3]]
@@ -1270,8 +1283,8 @@ async def _run_web_check(message: Message, links: list, since: date):
             pass
 
     lines = [f"🌐 Проверка по ссылкам завершена (отзывы с {since:%d.%m.%Y})", ""]
-    for n, (url, total, mine) in enumerate(per_link, 1):
-        lines.append(f"{n}) {url}\n    отзывов на карте: {total}, твоих: {mine}")
+    for n, (url, total, mine, info) in enumerate(per_link, 1):
+        lines.append(f"{n}) {url}\n    отзывов с даты: {total}, твоих: {mine}\n    {info}")
     if new_all:
         lines += ["", f"✅ Отмечено пройденными: {len(new_all)}"]
         lines += [f"{i}) {snip(f[1])}" for i, f in enumerate(new_all, 1)]
