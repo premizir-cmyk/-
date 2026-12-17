@@ -1239,7 +1239,12 @@ async def _run_web_check(message: Message, links: list, since: date):
             failed.append((url, "это не ссылка Яндекс Карт"))
             continue
         try:
-            revs = await asyncio.to_thread(ya_reviews.fetch_reviews, url, since)
+            revs = await asyncio.wait_for(
+                asyncio.to_thread(ya_reviews.fetch_reviews, url, since), timeout=180
+            )
+        except asyncio.TimeoutError:
+            failed.append((url, "браузер завис (больше 3 минут), попробуй позже"))
+            continue
         except Exception as e:
             logging.exception("fetch_reviews")
             failed.append((url, str(e)[:120] or type(e).__name__))
