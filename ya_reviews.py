@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 from playwright.sync_api import TimeoutError as PWTimeout
@@ -90,6 +91,35 @@ def _org_base(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+UAS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "TelegramBot (like TwitterBot)",
+]
+
+
+def _resolve_http(url: str) -> str | None:
+    """Разворачивает короткую ссылку обычным запросом (без браузера), следуя редиректам."""
+    for ua in UAS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept-Language": "ru-RU,ru;q=0.9"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                final = r.geturl()
+                html = r.read(300000).decode("utf-8", "ignore")
+        except Exception as e:
+            _log("http-разворот не удался:", type(e).__name__, str(e)[:80])
+            continue
+        b = _org_base(final)
+        if b:
+            return b
+        m = re.search(r"yandex\.[a-z.]+/maps/org/([^/\"'?#\\]+)/(\d+)", html)
+        if m:
+            return f"https://yandex.ru/maps/org/{m.group(1)}/{m.group(2)}"
+        m = re.search(r"[?&]oid=(\d+)", final)
+        if m:
+            return f"https://yandex.ru/maps/org/x/{m.group(1)}"
+    return None
+
+
 def _find_base(page, deep: bool = False) -> str | None:
     """Адрес организации по текущей странице: из URL, из oid=, а при deep ещё и из HTML."""
     b = _org_base(page.url)
@@ -119,6 +149,10 @@ def _snapshot(page):
     """Заголовок, адрес, похожие классы и скриншот страницы — чтобы понять, что видит браузер."""
     last_debug["title"] = page.title()[:120]
     last_debug["page_url"] = page.url[:200]
+    try:
+        last_debug["body"] = page.inner_text("body")[:300]
+    except Exception:
+        last_debug["body"] = ""
     try:
         classes = page.evaluate(
             "() => [...new Set([...document.querySelectorAll('[class*=review]')]"
@@ -153,8 +187,10 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
             )
             _log("браузер запущен")
 
-            base = _org_base(url)
-            if not base:  # короткая ссылка: откроем и посмотрим, куда она привела
+            base = _org_base(url) or _resolve_http(url)
+            if base:
+                _log("организация:", base)
+            if not base:  # короткая ссылка: откроем в браузере и посмотрим, куда она привела
                 page.goto(url, wait_until="domcontentloaded")
                 for _ in range(12):  # ждём, пока короткая ссылка перекинет на организацию
                     base = _find_base(page)
@@ -165,6 +201,7 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
                     _check_captcha(page)
                     base = _find_base(page, deep=True)
                 if not base:
+                    _snapshot(page)
                     raise RuntimeError(
                         f"не нашёл организацию по ссылке (открылось: {page.url[:160]}; "
                         f"заголовок: {page.title()[:60]})"
