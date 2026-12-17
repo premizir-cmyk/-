@@ -19,6 +19,7 @@ MAX_REVIEWS = 300
 SYSTEM_CHROME = "/usr/bin/google-chrome-stable"
 MSK = timezone(timedelta(hours=3))
 _lock = threading.Lock()  # один браузер за раз, экономим память
+last_debug: dict = {}  # что увидел браузер в последний раз (для диагностики)
 
 MONTHS = {
     "января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6,
@@ -83,13 +84,53 @@ def _org_base(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _find_base(page, deep: bool = False) -> str | None:
+    """Адрес организации по текущей странице: из URL, из oid=, а при deep ещё и из HTML."""
+    b = _org_base(page.url)
+    if b:
+        return b
+    m = re.search(r"[?&]oid=(\d+)", page.url)
+    if m:
+        return f"https://yandex.ru/maps/org/x/{m.group(1)}"
+    if deep:
+        try:
+            html = page.content()
+        except Exception:
+            return None
+        m = re.search(r"yandex\.[a-z.]+/maps/org/([^/\"'?#\\]+)/(\d+)", html)
+        if m:
+            return f"https://yandex.ru/maps/org/{m.group(1)}/{m.group(2)}"
+    return None
+
+
 def _check_captcha(page):
-    if "captcha" in page.url.lower() or "вы не робот" in page.content().lower():
+    html = page.content().lower()
+    if "captcha" in page.url.lower() or "smartcaptcha" in html or "не робот" in html:
         raise RuntimeError("Яндекс показал капчу")
+
+
+def _snapshot(page):
+    """Заголовок, адрес, похожие классы и скриншот страницы — чтобы понять, что видит браузер."""
+    last_debug["title"] = page.title()[:120]
+    last_debug["page_url"] = page.url[:200]
+    try:
+        classes = page.evaluate(
+            "() => [...new Set([...document.querySelectorAll('[class*=review]')]"
+            ".map(e => e.className).filter(c => typeof c === 'string'))].slice(0, 12)"
+        )
+        last_debug["classes"] = "; ".join(classes)
+    except Exception:
+        last_debug["classes"] = ""
+    try:
+        last_debug["screenshot"] = page.screenshot(type="jpeg", quality=50)
+    except Exception:
+        pass
 
 
 def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS) -> list[dict]:
     today = today_msk()
+    last_debug.clear()
+    last_debug["seen"] = 0
     with _lock, sync_playwright() as p:
         browser = _launch(p)
         try:
@@ -99,18 +140,27 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
             base = _org_base(url)
             if not base:  # короткая ссылка: откроем и посмотрим, куда она привела
                 page.goto(url, wait_until="domcontentloaded")
-                page.wait_for_timeout(2500)
-                _check_captcha(page)
-                base = _org_base(page.url)
+                for _ in range(12):  # ждём, пока короткая ссылка перекинет на организацию
+                    base = _find_base(page)
+                    if base:
+                        break
+                    page.wait_for_timeout(1000)
                 if not base:
-                    raise RuntimeError("не нашёл организацию по ссылке")
+                    _check_captcha(page)
+                    base = _find_base(page, deep=True)
+                if not base:
+                    raise RuntimeError(
+                        f"не нашёл организацию по ссылке (открылось: {page.url[:160]}; "
+                        f"заголовок: {page.title()[:60]})"
+                    )
 
             page.goto(base + "/reviews/?ranking=by_time", wait_until="domcontentloaded")
             try:
                 page.wait_for_selector(".business-review-view", timeout=20000)
             except PWTimeout:
                 _check_captcha(page)
-                return []  # отзывов нет
+                _snapshot(page)
+                return []  # отзывов нет или вёрстка другая
 
             parsed: list[date | None] = []
             prev, stale = 0, 0
@@ -133,6 +183,9 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
                 items[-1].scroll_into_view_if_needed()
                 page.wait_for_timeout(1200)
 
+            last_debug["seen"] = len(parsed)
+            known_dates = [d for d in parsed if d]
+            last_debug["oldest"] = min(known_dates) if known_dates else None
             result = []
             for it, d in zip(page.query_selector_all(".business-review-view"), parsed):
                 if since and d and d < since:
