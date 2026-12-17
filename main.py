@@ -1228,6 +1228,22 @@ async def run_web_check(message: Message, uid: int, since: date):
             await message.answer(f"Проверка прервалась: {e}")
 
 
+async def send_debug(message: Message, dbg: dict):
+    """Скриншот того, что увидел браузер (если он есть) — помогает понять, почему 0 отзывов."""
+    if not dbg.get("screenshot"):
+        return
+    try:
+        await message.answer_photo(
+            BufferedInputFile(dbg["screenshot"], filename="page.jpg"),
+            caption=(
+                f"Что увидел браузер: {dbg.get('title', '')}\n{dbg.get('page_url', '')}\n"
+                f"{dbg.get('body', '')}\n{dbg.get('classes', '')}"
+            )[:1000],
+        )
+    except Exception:
+        logging.exception("send_debug")
+
+
 async def _run_web_check(message: Message, links: list, since: date):
     status = await message.answer(
         f"⏳ Проверяю ссылок: {len(links)}, отзывы с {since:%d.%m.%Y}. "
@@ -1247,6 +1263,7 @@ async def _run_web_check(message: Message, links: list, since: date):
             continue
         except Exception as e:
             logging.exception("fetch_reviews")
+            await send_debug(message, dict(getattr(ya_reviews, "last_debug", {})))
             failed.append((url, str(e)[:120] or type(e).__name__))
             continue
 
@@ -1270,14 +1287,8 @@ async def _run_web_check(message: Message, links: list, since: date):
         if dbg.get("oldest"):
             info += f", самый старый: {dbg['oldest']:%d.%m.%Y}"
         per_link.append((url, len(revs), len(found), info))
-        if not dbg.get("seen") and dbg.get("screenshot"):
-            await message.answer_photo(
-                BufferedInputFile(dbg["screenshot"], filename="page.jpg"),
-                caption=(
-                    f"Что увидел браузер: {dbg.get('title', '')}\n"
-                    f"{dbg.get('page_url', '')}\n{dbg.get('classes', '')}"
-                )[:1000],
-            )
+        if not dbg.get("seen"):
+            await send_debug(message, dbg)
         new_all += new
         already_all += [f for f in found if f[2]]
         earlier_all += [f for f in found if not f[2] and f[3]]
