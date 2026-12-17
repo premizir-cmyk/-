@@ -10,12 +10,18 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
 MAX_REVIEWS = 300
+DEADLINE_SEC = 100  # потолок времени на одну ссылку
+
+
+def _log(*a):
+    print("[ya]", *a, flush=True)
 SYSTEM_CHROME = "/usr/bin/google-chrome-stable"
 MSK = timezone(timedelta(hours=3))
 _lock = threading.Lock()  # один браузер за раз, экономим память
@@ -131,11 +137,21 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
     today = today_msk()
     last_debug.clear()
     last_debug["seen"] = 0
+    deadline = time.monotonic() + DEADLINE_SEC
     with _lock, sync_playwright() as p:
+        _log("запускаю браузер", url[:80])
         browser = _launch(p)
         try:
             page = browser.new_page(locale="ru-RU")
             page.set_default_timeout(30000)
+            # картинки, видео и шрифты не нужны: быстрее и меньше памяти
+            page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ("image", "media", "font")
+                else route.continue_(),
+            )
+            _log("браузер запущен")
 
             base = _org_base(url)
             if not base:  # короткая ссылка: откроем и посмотрим, куда она привела
@@ -154,6 +170,7 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
                         f"заголовок: {page.title()[:60]})"
                     )
 
+            _log("открываю отзывы", base)
             page.goto(base + "/reviews/?ranking=by_time", wait_until="domcontentloaded")
             try:
                 page.wait_for_selector(".business-review-view", timeout=20000)
@@ -169,7 +186,7 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
                 n = len(items)
                 for i in range(len(parsed), n):
                     parsed.append(_item_date(items[i], today))
-                if n >= limit:
+                if n >= limit or time.monotonic() > deadline:
                     break
                 known = [d for d in parsed if d]
                 # список идёт от новых к старым — дошли до старше нужной даты, хватит
@@ -183,6 +200,7 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
                 items[-1].scroll_into_view_if_needed()
                 page.wait_for_timeout(1200)
 
+            _log("собрано отзывов на странице:", len(parsed))
             last_debug["seen"] = len(parsed)
             known_dates = [d for d in parsed if d]
             last_debug["oldest"] = min(known_dates) if known_dates else None
