@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -85,20 +86,39 @@ JS_SCROLL = """() => {
 }"""
 
 
+def _proxy() -> dict | None:
+    """YA_PROXY=http://логин:пароль@хост:порт (или без логина) — российский прокси для Яндекса."""
+    raw = os.getenv("YA_PROXY", "").strip()
+    if not raw:
+        return None
+    u = urllib.parse.urlparse(raw)
+    if not u.hostname:
+        return None
+    px = {"server": f"{u.scheme or 'http'}://{u.hostname}:{u.port or 80}"}
+    if u.username:
+        px["username"] = urllib.parse.unquote(u.username)
+        px["password"] = urllib.parse.unquote(u.password or "")
+    return px
+
+
 def _launch(p):
-    args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    kw = {"headless": True, "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]}
+    px = _proxy()
+    if px:
+        kw["proxy"] = px
+        _log("использую прокси", px["server"])
     exe = os.getenv("CHROMIUM_PATH") or (SYSTEM_CHROME if os.path.exists(SYSTEM_CHROME) else None)
     if exe:
         try:
-            return p.chromium.launch(headless=True, executable_path=exe, args=args)
+            return p.chromium.launch(executable_path=exe, **kw)
         except Exception:
             pass
     try:
-        return p.chromium.launch(headless=True, args=args)
+        return p.chromium.launch(**kw)
     except Exception:
         # браузера Playwright нет — докачиваем и пробуем ещё раз
         subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
-        return p.chromium.launch(headless=True, args=args)
+        return p.chromium.launch(**kw)
 
 
 def _org_base(url: str) -> str | None:
@@ -204,6 +224,7 @@ def fetch_reviews(url: str, since: date | None = None, limit: int = MAX_REVIEWS)
 
             base = _org_base(url) or _resolve_http(url)
             if base:
+                base = re.sub(r"^https?://yandex\.[a-z.]+", "https://yandex.ru", base)
                 _log("организация:", base)
             if not base:  # короткая ссылка: откроем в браузере и посмотрим, куда она привела
                 page.goto(url, wait_until="domcontentloaded")
